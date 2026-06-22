@@ -9,22 +9,25 @@ from PIL import Image
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QComboBox, QLineEdit, QScrollArea,
                                QFileDialog, QTextEdit, QMessageBox, QFrame)
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QPoint
+from PySide6.QtGui import QPixmap, QDrag
+
+# 全局：记录当前正在拖拽的行
+_dragging_row = None
+
+# --------------------
+# 图片加载（PIL 支持中文路径）
+# --------------------
 
 def load_image(path):
     """用 PIL 加载图片，解决路径含中文/特殊字符时 OpenCV 无法读取的问题"""
     return Image.open(path)
 
-# --------------------------
-# 核心逻辑
-# --------------------------
+# --------------------
+# RPA 核心引擎
+# --------------------
 
 def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
-    """
-    reTry: 1 (一次), -1 (无限), >1 (指定次数)
-    timeout: 超时时间(秒)，默认60秒。
-    img 支持含中文/特殊字符的路径，内部用 PIL 加载。
-    """
     start_time = time.time()
     pil_img = load_image(img)
 
@@ -71,10 +74,6 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
             time.sleep(0.1)
 
 def mouseMove(img, reTry, timeout=60):
-    """
-    鼠标悬停（移动但不点击）
-    img 支持含中文/特殊字符的路径，内部用 PIL 加载。
-    """
     start_time = time.time()
     pil_img = load_image(img)
     while True:
@@ -103,59 +102,48 @@ class RPAEngine:
     def run_tasks(self, tasks, loop_forever=False, callback_msg=None):
         self.is_running = True
         self.stop_requested = False
-
         try:
             while True:
                 for idx, task in enumerate(tasks):
                     if self.stop_requested:
                         if callback_msg: callback_msg("任务已停止")
                         return
-
                     cmd_type = task.get("type")
                     cmd_value = task.get("value")
                     retry = task.get("retry", 1)
-
                     if callback_msg:
                         callback_msg(f"执行步骤 {idx+1}: 类型={cmd_type}, 内容={cmd_value}")
 
                     if cmd_type == 1.0:
                         mouseClick(1, "left", cmd_value, retry)
                         if callback_msg: callback_msg(f"单击左键: {cmd_value}")
-
                     elif cmd_type == 2.0:
                         mouseClick(2, "left", cmd_value, retry)
                         if callback_msg: callback_msg(f"双击左键: {cmd_value}")
-
                     elif cmd_type == 3.0:
                         mouseClick(1, "right", cmd_value, retry)
                         if callback_msg: callback_msg(f"右键单击: {cmd_value}")
-
                     elif cmd_type == 4.0:
                         pyperclip.copy(str(cmd_value))
                         pyautogui.hotkey('ctrl', 'v')
                         time.sleep(0.5)
                         if callback_msg: callback_msg(f"输入文本: {cmd_value}")
-
                     elif cmd_type == 5.0:
                         sleep_time = float(cmd_value)
                         time.sleep(sleep_time)
                         if callback_msg: callback_msg(f"等待 {sleep_time} 秒")
-
                     elif cmd_type == 6.0:
                         scroll_val = int(cmd_value)
                         pyautogui.scroll(scroll_val)
                         if callback_msg: callback_msg(f"滚轮滑动 {scroll_val}")
-
                     elif cmd_type == 7.0:
                         keys = str(cmd_value).lower().split('+')
                         keys = [k.strip() for k in keys]
                         pyautogui.hotkey(*keys)
                         if callback_msg: callback_msg(f"按键组合: {cmd_value}")
-
                     elif cmd_type == 8.0:
                         mouseMove(cmd_value, retry)
                         if callback_msg: callback_msg(f"鼠标悬停: {cmd_value}")
-
                     elif cmd_type == 9.0:
                         path = str(cmd_value)
                         if os.path.isdir(path):
@@ -170,10 +158,8 @@ class RPAEngine:
 
                 if not loop_forever:
                     break
-
                 if callback_msg: callback_msg("等待 0.1 秒进入下一轮循环...")
                 time.sleep(0.1)
-
         except Exception as e:
             if callback_msg: callback_msg(f"执行出错: {e}")
             traceback.print_exc()
@@ -181,9 +167,9 @@ class RPAEngine:
             self.is_running = False
             if callback_msg: callback_msg("任务结束")
 
-# --------------------------
-# GUI 界面
-# --------------------------
+# --------------------
+# GUI 组件定义
+# --------------------
 
 CMD_TYPES = {
     "左键单击": 1.0,
@@ -194,71 +180,232 @@ CMD_TYPES = {
     "滚轮滑动": 6.0,
     "系统按键": 7.0,
     "鼠标悬停": 8.0,
-    "截图保存": 9.0
+    "截图保存": 9.0,
 }
-
 CMD_TYPES_REV = {v: k for k, v in CMD_TYPES.items()}
+IMAGE_TYPES = {1.0, 2.0, 3.0, 8.0}
 
-class WorkerThread(QThread):
-    log_signal = Signal(str)
-    finished_signal = Signal()
 
-    def __init__(self, engine, tasks, loop_forever):
+class ThumbnailLabel(QLabel):
+    """可接收键盘焦点、支持 Ctrl+V 粘贴图片的缩略图控件"""
+
+    def __init__(self, task_row):
         super().__init__()
-        self.engine = engine
-        self.tasks = tasks
-        self.loop_forever = loop_forever
+        self.task_row = task_row
+        self.setFixedSize(40, 40)
+        self.setAlignment(Qt.AlignCenter)
+        self.setStyleSheet(
+            "border: 1px dashed #bbb; background: #f5f5f5; border-radius: 3px; color: #bbb; font-size: 18px;"
+        )
+        self.setText("🖼")
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.setToolTip("点击此处后按 Ctrl+V 可粘贴剪贴板中的图片")
 
-    def run(self):
-        self.engine.run_tasks(self.tasks, self.loop_forever, self.log_callback)
-        self.finished_signal.emit()
+    def update_image(self, path):
+        if path and os.path.exists(path):
+            try:
+                pixmap = QPixmap(path)
+                if not pixmap.isNull():
+                    self.setPixmap(
+                        pixmap.scaled(38, 38, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    )
+                    self.setStyleSheet(
+                        "border: 1px solid #4CAF50; background: #f5f5f5; border-radius: 3px;"
+                    )
+                    self.setToolTip(path)
+                    return
+            except Exception:
+                pass
+        self.setPixmap(QPixmap())
+        self.setText("🖼")
+        self.setStyleSheet(
+            "border: 1px dashed #bbb; background: #f5f5f5; border-radius: 3px; color: #bbb; font-size: 18px;"
+        )
+        self.setToolTip("点击此处后按 Ctrl+V 可粘贴剪贴板中的图片")
 
-    def log_callback(self, msg):
-        self.log_signal.emit(msg)
+    def mousePressEvent(self, event):
+        self.setFocus()
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_V and (event.modifiers() & Qt.ControlModifier):
+            self.task_row.paste_from_clipboard()
+        else:
+            super().keyPressEvent(event)
+
+
+class DragHandle(QLabel):
+    """拖拽排序手柄"""
+
+    def __init__(self):
+        super().__init__("⠿")
+        self.setFixedWidth(22)
+        self.setAlignment(Qt.AlignCenter)
+        self.setCursor(Qt.SizeVerCursor)
+        self.setStyleSheet("color: #bbb; font-size: 18px;")
+        self.setToolTip("拖动调整步骤顺序")
+
+
+class TaskContainer(QWidget):
+    """支持内部拖拽排序的任务列表容器"""
+
+    def __init__(self, rows_ref, task_layout):
+        super().__init__()
+        self._rows = rows_ref
+        self._task_layout = task_layout
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasText() and event.mimeData().text() == "waterrpa_row":
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasText() and event.mimeData().text() == "waterrpa_row":
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        global _dragging_row
+        if _dragging_row is None or _dragging_row not in self._rows:
+            event.ignore()
+            return
+
+        drop_y = event.position().y()
+
+        # 找到目标插入位置
+        target_idx = len(self._rows)
+        for i, row in enumerate(self._rows):
+            if drop_y < row.y() + row.height() / 2:
+                target_idx = i
+                break
+
+        src_idx = self._rows.index(_dragging_row)
+
+        # 位置不变则不重排
+        if target_idx == src_idx or target_idx == src_idx + 1:
+            event.ignore()
+            return
+
+        # 更新 rows 列表
+        self._rows.pop(src_idx)
+        insert_at = target_idx if target_idx < src_idx else target_idx - 1
+        self._rows.insert(insert_at, _dragging_row)
+
+        # 重建布局
+        while self._task_layout.count():
+            self._task_layout.takeAt(0)
+        for row in self._rows:
+            self._task_layout.addWidget(row)
+        self._task_layout.addStretch()
+
+        event.acceptProposedAction()
+
 
 class TaskRow(QFrame):
-    def __init__(self, parent_layout, delete_callback):
+    def __init__(self, parent_layout, delete_callback, get_image_dir_fn):
         super().__init__()
-        self.setFrameShape(QFrame.StyledPanel)
-        self.layout = QHBoxLayout(self)
-        self.layout.setContentsMargins(5, 5, 5, 5)
+        self._get_image_dir = get_image_dir_fn
+        self._drag_start_pos = None
 
+        self.setFrameShape(QFrame.StyledPanel)
+        row_layout = QHBoxLayout(self)
+        row_layout.setContentsMargins(4, 4, 4, 4)
+        row_layout.setSpacing(5)
+
+        # ① 拖拽手柄
+        self._handle = DragHandle()
+        self._handle.mousePressEvent = self._drag_press
+        self._handle.mouseMoveEvent = self._drag_move
+        row_layout.addWidget(self._handle)
+
+        # ② 操作类型
         self.type_combo = QComboBox()
         self.type_combo.addItems(list(CMD_TYPES.keys()))
         self.type_combo.currentTextChanged.connect(self.on_type_changed)
-        self.layout.addWidget(self.type_combo)
+        row_layout.addWidget(self.type_combo)
 
+        # ③ 缩略图（只对图片类操作显示）
+        self.thumbnail = ThumbnailLabel(self)
+        row_layout.addWidget(self.thumbnail)
+
+        # ④ 参数输入框
         self.value_input = QLineEdit()
-        self.value_input.setPlaceholderText("参数值 (如图片路径、文本、时间)")
-        self.layout.addWidget(self.value_input)
+        self.value_input.setPlaceholderText("图片路径（或点缩略图后 Ctrl+V 粘贴）")
+        self.value_input.textChanged.connect(self._on_value_changed)
+        row_layout.addWidget(self.value_input)
 
+        # ⑤ 选择文件按钮
         self.file_btn = QPushButton("选择图片")
+        self.file_btn.setFixedWidth(76)
         self.file_btn.clicked.connect(self.select_file)
-        self.file_btn.setVisible(True)
-        self.layout.addWidget(self.file_btn)
+        row_layout.addWidget(self.file_btn)
 
+        # ⑥ 重试次数
         self.retry_input = QLineEdit()
-        self.retry_input.setPlaceholderText("重试次数 (1=一次, -1=无限)")
+        self.retry_input.setPlaceholderText("重试")
         self.retry_input.setText("1")
-        self.retry_input.setFixedWidth(100)
-        self.retry_input.setVisible(True)
-        self.layout.addWidget(self.retry_input)
+        self.retry_input.setFixedWidth(46)
+        row_layout.addWidget(self.retry_input)
 
-        self.del_btn = QPushButton("X")
-        self.del_btn.setStyleSheet("color: red; font-weight: bold;")
-        self.del_btn.setFixedWidth(30)
-        self.del_btn.clicked.connect(lambda: delete_callback(self))
-        self.layout.addWidget(self.del_btn)
+        # ⑦ 删除按钮
+        del_btn = QPushButton("✕")
+        del_btn.setStyleSheet("color: red; font-weight: bold;")
+        del_btn.setFixedWidth(26)
+        del_btn.clicked.connect(lambda: delete_callback(self))
+        row_layout.addWidget(del_btn)
 
         parent_layout.addWidget(self)
 
+    # --- 拖拽逻辑 ---
+
+    def _drag_press(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_start_pos = event.pos()
+
+    def _drag_move(self, event):
+        global _dragging_row
+        if not (event.buttons() & Qt.LeftButton) or self._drag_start_pos is None:
+            return
+        if (event.pos() - self._drag_start_pos).manhattanLength() < QApplication.startDragDistance():
+            return
+
+        _dragging_row = self
+        drag = QDrag(self._handle)
+        mime = QMimeData()
+        mime.setText("waterrpa_row")
+        drag.setMimeData(mime)
+
+        # 用行截图作为拖拽预览
+        pix = self.grab()
+        scaled = pix.scaledToWidth(min(pix.width(), 500), Qt.SmoothTransformation)
+        drag.setPixmap(scaled)
+        drag.setHotSpot(QPoint(scaled.width() // 2, scaled.height() // 2))
+
+        drag.exec(Qt.MoveAction)
+        _dragging_row = None
+
+    # --- 图片路径变化时刷新缩略图 ---
+
+    def _on_value_changed(self, text):
+        if CMD_TYPES[self.type_combo.currentText()] in IMAGE_TYPES:
+            self.thumbnail.update_image(text)
+
+    # --- 类型切换时调整可见性 ---
+
     def on_type_changed(self, text):
         cmd_type = CMD_TYPES[text]
-        if cmd_type in [1.0, 2.0, 3.0, 8.0]:
+        is_img = cmd_type in IMAGE_TYPES
+
+        self.thumbnail.setVisible(is_img)
+
+        if is_img:
             self.file_btn.setVisible(True)
             self.file_btn.setText("选择图片")
             self.retry_input.setVisible(True)
-            self.value_input.setPlaceholderText("图片路径")
+            self.value_input.setPlaceholderText("图片路径（或点缩略图后 Ctrl+V 粘贴）")
         elif cmd_type == 4.0:
             self.file_btn.setVisible(False)
             self.retry_input.setVisible(False)
@@ -277,9 +424,54 @@ class TaskRow(QFrame):
             self.value_input.setPlaceholderText("组合键 (如 ctrl+s, alt+tab)")
         elif cmd_type == 9.0:
             self.file_btn.setVisible(True)
-            self.file_btn.setText("选择保存文件夹")
+            self.file_btn.setText("选择文件夹")
             self.retry_input.setVisible(False)
             self.value_input.setPlaceholderText("保存目录 (如 D:\\Screenshots)")
+
+    # --- 粘贴剪贴板图片 ---
+
+    def paste_from_clipboard(self):
+        clipboard = QApplication.clipboard()
+        mime = clipboard.mimeData()
+
+        if mime.hasImage():
+            q_image = clipboard.image()
+            if not q_image.isNull():
+                save_dir = self._get_image_dir()
+                os.makedirs(save_dir, exist_ok=True)
+                ts = time.strftime("%Y%m%d_%H%M%S_%f")[:19]
+                filepath = os.path.join(save_dir, f"paste_{ts}.png")
+                q_image.save(filepath)
+                self.value_input.setText(filepath)
+                self.thumbnail.update_image(filepath)
+                return
+
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    path = url.toLocalFile()
+                    if path.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp')):
+                        self.value_input.setText(path)
+                        self.thumbnail.update_image(path)
+                        return
+
+    # --- 选择文件 ---
+
+    def select_file(self):
+        cmd_type = CMD_TYPES[self.type_combo.currentText()]
+        if cmd_type == 9.0:
+            folder = QFileDialog.getExistingDirectory(self, "选择保存文件夹", os.getcwd())
+            if folder:
+                self.value_input.setText(folder)
+        else:
+            filename, _ = QFileDialog.getOpenFileName(
+                self, "选择图片", os.getcwd(), "Image Files (*.png *.jpg *.jpeg *.bmp)"
+            )
+            if filename:
+                self.value_input.setText(filename)
+                self.thumbnail.update_image(filename)
+
+    # --- 数据读写 ---
 
     def set_data(self, data):
         cmd_type = data.get("type")
@@ -289,24 +481,15 @@ class TaskRow(QFrame):
             self.type_combo.setCurrentText(CMD_TYPES_REV[cmd_type])
         self.value_input.setText(str(value))
         self.retry_input.setText(str(retry))
-
-    def select_file(self):
-        cmd_type = CMD_TYPES[self.type_combo.currentText()]
-        if cmd_type == 9.0:
-            folder = QFileDialog.getExistingDirectory(self, "选择保存文件夹", os.getcwd())
-            if folder:
-                self.value_input.setText(folder)
-        else:
-            filename, _ = QFileDialog.getOpenFileName(self, "选择图片", os.getcwd(), "Image Files (*.png *.jpg *.bmp)")
-            if filename:
-                self.value_input.setText(filename)
+        if cmd_type in IMAGE_TYPES:
+            self.thumbnail.update_image(str(value))
 
     def get_data(self):
         cmd_type = CMD_TYPES[self.type_combo.currentText()]
         value = self.value_input.text()
         try:
-            if cmd_type in [5.0, 6.0]:
-                if not value: value = "0"
+            if cmd_type in [5.0, 6.0] and not value:
+                value = "0"
             retry = 1
             if self.retry_input.isVisible():
                 retry_text = self.retry_input.text()
@@ -314,37 +497,58 @@ class TaskRow(QFrame):
                     retry = int(retry_text)
         except ValueError:
             pass
-        return {
-            "type": cmd_type,
-            "value": value,
-            "retry": retry
-        }
+        return {"type": cmd_type, "value": value, "retry": retry}
+
+
+class WorkerThread(QThread):
+    log_signal = Signal(str)
+    finished_signal = Signal()
+
+    def __init__(self, engine, tasks, loop_forever):
+        super().__init__()
+        self.engine = engine
+        self.tasks = tasks
+        self.loop_forever = loop_forever
+
+    def run(self):
+        self.engine.run_tasks(self.tasks, self.loop_forever, self.log_callback)
+        self.finished_signal.emit()
+
+    def log_callback(self, msg):
+        self.log_signal.emit(msg)
+
+
+# --------------------
+# 主窗口
+# --------------------
 
 class RPAWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("不高兴就喝水 RPA 配置工具")
-        self.resize(800, 600)
+        self.resize(860, 620)
 
         self.engine = RPAEngine()
         self.worker = None
         self.rows = []
+        self.current_json_path = None  # 当前已保存/加载的 JSON 路径
 
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+        main_layout.setSpacing(6)
 
+        # 顶部工具栏
         top_bar = QHBoxLayout()
-
-        self.add_btn = QPushButton("+ 新增指令")
+        self.add_btn = QPushButton("＋ 新增步骤")
         self.add_btn.clicked.connect(self.add_row)
         top_bar.addWidget(self.add_btn)
 
-        self.save_btn = QPushButton("保存配置")
+        self.save_btn = QPushButton("💾 保存配置")
         self.save_btn.clicked.connect(self.save_config)
         top_bar.addWidget(self.save_btn)
 
-        self.load_btn = QPushButton("导入配置")
+        self.load_btn = QPushButton("📂 导入配置")
         self.load_btn.clicked.connect(self.load_config)
         top_bar.addWidget(self.load_btn)
 
@@ -354,66 +558,88 @@ class RPAWindow(QMainWindow):
         self.loop_check.addItems(["执行一次", "循环执行"])
         top_bar.addWidget(self.loop_check)
 
-        self.start_btn = QPushButton("开始运行")
-        self.start_btn.setStyleSheet("background-color: #4CAF50; color: white;")
+        self.start_btn = QPushButton("▶ 开始运行")
+        self.start_btn.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
         self.start_btn.clicked.connect(self.start_task)
         top_bar.addWidget(self.start_btn)
 
-        self.stop_btn = QPushButton("停止")
-        self.stop_btn.setStyleSheet("background-color: #f44336; color: white;")
+        self.stop_btn = QPushButton("■ 停止")
+        self.stop_btn.setStyleSheet("background-color: #f44336; color: white; font-weight: bold;")
         self.stop_btn.clicked.connect(self.stop_task)
         self.stop_btn.setEnabled(False)
         top_bar.addWidget(self.stop_btn)
 
         main_layout.addLayout(top_bar)
 
+        # 任务列表（可滚动，支持拖拽排序）
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        self.task_container = QWidget()
-        self.task_layout = QVBoxLayout(self.task_container)
+
+        self.task_layout = QVBoxLayout()
         self.task_layout.addStretch()
+
+        self.task_container = TaskContainer(self.rows, self.task_layout)
+        self.task_container.setLayout(self.task_layout)
         scroll.setWidget(self.task_container)
         main_layout.addWidget(scroll)
 
+        # 日志
         self.log_area = QTextEdit()
         self.log_area.setReadOnly(True)
-        self.log_area.setMaximumHeight(150)
+        self.log_area.setMaximumHeight(130)
         main_layout.addWidget(QLabel("运行日志:"))
         main_layout.addWidget(self.log_area)
 
+        # 默认添加一行
         self.add_row()
 
+    # --- 图片存储目录 ---
+
+    def get_image_dir(self):
+        if self.current_json_path:
+            return os.path.join(os.path.dirname(self.current_json_path), "images")
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "images")
+
+    # --- 行管理 ---
+
     def add_row(self, data=None):
-        self.task_layout.takeAt(self.task_layout.count() - 1)
-        row = TaskRow(self.task_layout, self.delete_row)
+        self.task_layout.takeAt(self.task_layout.count() - 1)  # 移除末尾弹簧
+        row = TaskRow(self.task_layout, self.delete_row, self.get_image_dir)
         if data:
             row.set_data(data)
         self.rows.append(row)
-        self.task_layout.addStretch()
+        self.task_layout.addStretch()  # 补回弹簧
 
     def delete_row(self, row_widget):
         if row_widget in self.rows:
             self.rows.remove(row_widget)
             row_widget.deleteLater()
 
+    # --- 配置存取 ---
+
     def save_config(self):
-        tasks = []
-        for row in self.rows:
-            tasks.append(row.get_data())
+        tasks = [row.get_data() for row in self.rows]
         if not tasks:
             QMessageBox.warning(self, "警告", "没有可保存的配置")
             return
-        filename, _ = QFileDialog.getSaveFileName(self, "保存配置", os.getcwd(), "JSON Files (*.json);;Text Files (*.txt)")
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "保存配置",
+            self.current_json_path or os.getcwd(),
+            "JSON Files (*.json);;Text Files (*.txt)"
+        )
         if filename:
             try:
                 with open(filename, 'w', encoding='utf-8') as f:
                     json.dump(tasks, f, indent=4, ensure_ascii=False)
+                self.current_json_path = filename
                 QMessageBox.information(self, "成功", "配置已保存！")
             except Exception as e:
                 QMessageBox.critical(self, "错误", f"保存失败: {e}")
 
     def load_config(self):
-        filename, _ = QFileDialog.getOpenFileName(self, "导入配置", os.getcwd(), "JSON Files (*.json);;Text Files (*.txt)")
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "导入配置", os.getcwd(), "JSON Files (*.json);;Text Files (*.txt)"
+        )
         if not filename:
             return
         try:
@@ -424,11 +650,14 @@ class RPAWindow(QMainWindow):
             for row in self.rows:
                 row.deleteLater()
             self.rows.clear()
+            self.current_json_path = filename
             for task in tasks:
                 self.add_row(task)
             QMessageBox.information(self, "成功", f"成功导入 {len(tasks)} 条指令！")
         except Exception as e:
             QMessageBox.critical(self, "错误", f"导入失败: {e}")
+
+    # --- 任务执行 ---
 
     def start_task(self):
         tasks = []
@@ -441,12 +670,14 @@ class RPAWindow(QMainWindow):
         if not tasks:
             QMessageBox.warning(self, "警告", "请至少添加一条指令！")
             return
+
         self.log_area.clear()
         self.log("任务开始...")
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.add_btn.setEnabled(False)
-        loop = (self.loop_check.currentText() == "循环执行")
+
+        loop = self.loop_check.currentText() == "循环执行"
         self.worker = WorkerThread(self.engine, tasks, loop)
         self.worker.log_signal.connect(self.log)
         self.worker.finished_signal.connect(self.on_finished)
@@ -475,11 +706,13 @@ class RPAWindow(QMainWindow):
             self.worker.wait()
         event.accept()
 
+
 def main():
     app = QApplication(sys.argv)
     window = RPAWindow()
     window.show()
     sys.exit(app.exec())
+
 
 if __name__ == "__main__":
     main()
