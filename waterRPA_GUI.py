@@ -14,14 +14,44 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QPoint
 from PySide6.QtGui import QPixmap, QDrag
 
+# --------------------
 # Windows 全局热键常量
+# --------------------
 _MOD_CONTROL = 0x0002
 _MOD_SHIFT   = 0x0004
 _VK_G        = 0x47
 _HOTKEY_ID   = 1
 _WM_HOTKEY   = 0x0312
 
+# --------------------
+# 偏好设置持久化
+# --------------------
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PREFS_PATH  = os.path.join(_SCRIPT_DIR, "prefs.json")
+
+def load_prefs() -> dict:
+    defaults = {
+        "configs_dir": os.path.join(_SCRIPT_DIR, "configs"),
+        "last_config": None,
+    }
+    if os.path.exists(PREFS_PATH):
+        try:
+            with open(PREFS_PATH, "r", encoding="utf-8") as f:
+                defaults.update(json.load(f))
+        except Exception:
+            pass
+    return defaults
+
+def save_prefs(prefs: dict):
+    try:
+        with open(PREFS_PATH, "w", encoding="utf-8") as f:
+            json.dump(prefs, f, indent=4, ensure_ascii=False)
+    except Exception:
+        pass
+
+# --------------------
 # 全局：记录当前正在拖拽的行
+# --------------------
 _dragging_row = None
 
 # --------------------
@@ -283,8 +313,6 @@ class TaskContainer(QWidget):
             return
 
         drop_y = event.position().y()
-
-        # 找到目标插入位置
         target_idx = len(self._rows)
         for i, row in enumerate(self._rows):
             if drop_y < row.y() + row.height() / 2:
@@ -292,18 +320,14 @@ class TaskContainer(QWidget):
                 break
 
         src_idx = self._rows.index(_dragging_row)
-
-        # 位置不变则不重排
         if target_idx == src_idx or target_idx == src_idx + 1:
             event.ignore()
             return
 
-        # 更新 rows 列表
         self._rows.pop(src_idx)
         insert_at = target_idx if target_idx < src_idx else target_idx - 1
         self._rows.insert(insert_at, _dragging_row)
 
-        # 重建布局
         while self._task_layout.count():
             self._task_layout.takeAt(0)
         for row in self._rows:
@@ -324,42 +348,35 @@ class TaskRow(QFrame):
         row_layout.setContentsMargins(4, 4, 4, 4)
         row_layout.setSpacing(5)
 
-        # ① 拖拽手柄
         self._handle = DragHandle()
         self._handle.mousePressEvent = self._drag_press
         self._handle.mouseMoveEvent = self._drag_move
         row_layout.addWidget(self._handle)
 
-        # ② 操作类型
         self.type_combo = QComboBox()
         self.type_combo.addItems(list(CMD_TYPES.keys()))
         self.type_combo.currentTextChanged.connect(self.on_type_changed)
         row_layout.addWidget(self.type_combo)
 
-        # ③ 缩略图（只对图片类操作显示）
         self.thumbnail = ThumbnailLabel(self)
         row_layout.addWidget(self.thumbnail)
 
-        # ④ 参数输入框
         self.value_input = QLineEdit()
         self.value_input.setPlaceholderText("图片路径（或点缩略图后 Ctrl+V 粘贴）")
         self.value_input.textChanged.connect(self._on_value_changed)
         row_layout.addWidget(self.value_input)
 
-        # ⑤ 选择文件按钮
         self.file_btn = QPushButton("选择图片")
         self.file_btn.setFixedWidth(76)
         self.file_btn.clicked.connect(self.select_file)
         row_layout.addWidget(self.file_btn)
 
-        # ⑥ 重试次数
         self.retry_input = QLineEdit()
         self.retry_input.setPlaceholderText("重试")
         self.retry_input.setText("1")
         self.retry_input.setFixedWidth(46)
         row_layout.addWidget(self.retry_input)
 
-        # ⑦ 删除按钮
         del_btn = QPushButton("✕")
         del_btn.setStyleSheet("color: red; font-weight: bold;")
         del_btn.setFixedWidth(26)
@@ -367,8 +384,6 @@ class TaskRow(QFrame):
         row_layout.addWidget(del_btn)
 
         parent_layout.addWidget(self)
-
-    # --- 拖拽逻辑 ---
 
     def _drag_press(self, event):
         if event.button() == Qt.LeftButton:
@@ -387,7 +402,6 @@ class TaskRow(QFrame):
         mime.setText("waterrpa_row")
         drag.setMimeData(mime)
 
-        # 用行截图作为拖拽预览
         pix = self.grab()
         scaled = pix.scaledToWidth(min(pix.width(), 500), Qt.SmoothTransformation)
         drag.setPixmap(scaled)
@@ -396,13 +410,9 @@ class TaskRow(QFrame):
         drag.exec(Qt.MoveAction)
         _dragging_row = None
 
-    # --- 图片路径变化时刷新缩略图 ---
-
     def _on_value_changed(self, text):
         if CMD_TYPES[self.type_combo.currentText()] in IMAGE_TYPES:
             self.thumbnail.update_image(text)
-
-    # --- 类型切换时调整可见性 ---
 
     def on_type_changed(self, text):
         cmd_type = CMD_TYPES[text]
@@ -437,8 +447,6 @@ class TaskRow(QFrame):
             self.retry_input.setVisible(False)
             self.value_input.setPlaceholderText("保存目录 (如 D:\\Screenshots)")
 
-    # --- 粘贴剪贴板图片 ---
-
     def paste_from_clipboard(self):
         clipboard = QApplication.clipboard()
         mime = clipboard.mimeData()
@@ -464,8 +472,6 @@ class TaskRow(QFrame):
                         self.thumbnail.update_image(path)
                         return
 
-    # --- 选择文件 ---
-
     def select_file(self):
         cmd_type = CMD_TYPES[self.type_combo.currentText()]
         if cmd_type == 9.0:
@@ -479,8 +485,6 @@ class TaskRow(QFrame):
             if filename:
                 self.value_input.setText(filename)
                 self.thumbnail.update_image(filename)
-
-    # --- 数据读写 ---
 
     def set_data(self, data):
         cmd_type = data.get("type")
@@ -535,31 +539,36 @@ class RPAWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("不高兴就喝水 RPA 配置工具")
-        self.resize(860, 620)
+        self.resize(900, 640)
 
         self.engine = RPAEngine()
         self.worker = None
         self.rows = []
-        self.current_json_path = None  # 当前已保存/加载的 JSON 路径
+        self.current_json_path = None
+        self.prefs = load_prefs()
+        self._combo_updating = False  # 防止 scan 时误触 on_config_selected
 
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
-        main_layout.setSpacing(6)
+        main_layout.setSpacing(4)
 
-        # 顶部工具栏
+        # ── 第一行工具栏：编辑 & 执行 ──────────────────────────
         top_bar = QHBoxLayout()
+        top_bar.setSpacing(4)
+
         self.add_btn = QPushButton("＋ 新增步骤")
         self.add_btn.clicked.connect(self.add_row)
         top_bar.addWidget(self.add_btn)
 
-        self.save_btn = QPushButton("💾 保存配置")
+        self.save_btn = QPushButton("💾 保存")
         self.save_btn.clicked.connect(self.save_config)
         top_bar.addWidget(self.save_btn)
 
-        self.load_btn = QPushButton("📂 导入配置")
-        self.load_btn.clicked.connect(self.load_config)
-        top_bar.addWidget(self.load_btn)
+        self.import_btn = QPushButton("📂 导入任意")
+        self.import_btn.setToolTip("从任意位置导入 JSON 配置文件")
+        self.import_btn.clicked.connect(self.load_config_any)
+        top_bar.addWidget(self.import_btn)
 
         top_bar.addStretch()
 
@@ -580,7 +589,37 @@ class RPAWindow(QMainWindow):
 
         main_layout.addLayout(top_bar)
 
-        # 任务列表（可滚动，支持拖拽排序）
+        # ── 第二行工具栏：配置快速切换 ─────────────────────────
+        config_bar = QHBoxLayout()
+        config_bar.setSpacing(4)
+
+        config_bar.addWidget(QLabel("快速切换:"))
+
+        self.config_combo = QComboBox()
+        self.config_combo.setMinimumWidth(220)
+        self.config_combo.setToolTip("选择配置目录中的 JSON 文件一键切换")
+        self.config_combo.currentIndexChanged.connect(self.on_config_selected)
+        config_bar.addWidget(self.config_combo)
+
+        refresh_btn = QPushButton("🔄")
+        refresh_btn.setFixedWidth(32)
+        refresh_btn.setToolTip("重新扫描配置目录")
+        refresh_btn.clicked.connect(self.scan_configs)
+        config_bar.addWidget(refresh_btn)
+
+        set_dir_btn = QPushButton("⚙ 设置目录")
+        set_dir_btn.setToolTip("选择存放配置文件的文件夹")
+        set_dir_btn.clicked.connect(self.set_configs_dir)
+        config_bar.addWidget(set_dir_btn)
+
+        self.dir_label = QLabel()
+        self.dir_label.setStyleSheet("color: #888; font-size: 11px;")
+        config_bar.addWidget(self.dir_label)
+
+        config_bar.addStretch()
+        main_layout.addLayout(config_bar)
+
+        # ── 任务列表（可滚动，支持拖拽排序）──────────────────────
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
 
@@ -592,92 +631,257 @@ class RPAWindow(QMainWindow):
         scroll.setWidget(self.task_container)
         main_layout.addWidget(scroll)
 
-        # 日志
+        # ── 日志 ───────────────────────────────────────────────
         self.log_area = QTextEdit()
         self.log_area.setReadOnly(True)
-        self.log_area.setMaximumHeight(130)
+        self.log_area.setMaximumHeight(120)
         main_layout.addWidget(QLabel("运行日志:"))
         main_layout.addWidget(self.log_area)
 
-        # 默认添加一行
-        self.add_row()
+        # ── 初始化 ─────────────────────────────────────────────
+        # 确保 configs_dir 存在
+        os.makedirs(self.prefs["configs_dir"], exist_ok=True)
+        self._update_dir_label()
+
+        # 扫描目录（不触发切换）
+        self.scan_configs()
+
+        # 自动加载上次配置
+        last = self.prefs.get("last_config")
+        if last and os.path.exists(last):
+            self._load_file(last, silent=True)
+            self._sync_combo()
+        else:
+            self.add_row()  # 空白时默认一行
 
         # 注册全局热键 Ctrl+Shift+G
         ctypes.windll.user32.RegisterHotKey(
             int(self.winId()), _HOTKEY_ID, _MOD_CONTROL | _MOD_SHIFT, _VK_G
         )
 
-    # --- 图片存储目录 ---
+    # ──────────────────────────────────────────────────────────
+    # 配置目录管理
+    # ──────────────────────────────────────────────────────────
+
+    def set_configs_dir(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择配置目录", self.prefs["configs_dir"]
+        )
+        if folder:
+            self.prefs["configs_dir"] = folder
+            save_prefs(self.prefs)
+            os.makedirs(folder, exist_ok=True)
+            self._update_dir_label()
+            self.scan_configs()
+
+    def _update_dir_label(self):
+        d = self.prefs["configs_dir"]
+        # 只显示末尾两级路径，避免太长
+        parts = d.replace("\\", "/").rstrip("/").split("/")
+        short = "/".join(parts[-2:]) if len(parts) >= 2 else d
+        self.dir_label.setText(f"({short})")
+        self.dir_label.setToolTip(d)
+
+    def scan_configs(self):
+        """扫描 configs_dir，重新填充下拉框（不触发切换逻辑）"""
+        self._combo_updating = True
+        self.config_combo.clear()
+        self.config_combo.addItem("— 选择配置 —", userData=None)  # 占位项
+
+        d = self.prefs["configs_dir"]
+        if os.path.isdir(d):
+            files = sorted(
+                f for f in os.listdir(d) if f.lower().endswith(".json")
+            )
+            for f in files:
+                self.config_combo.addItem(f, userData=os.path.join(d, f))
+
+        self._combo_updating = False
+        self._sync_combo()
+
+    def _sync_combo(self):
+        """将下拉框选中项同步到 current_json_path"""
+        self._combo_updating = True
+        if self.current_json_path:
+            for i in range(1, self.config_combo.count()):
+                if self.config_combo.itemData(i) == self.current_json_path:
+                    self.config_combo.setCurrentIndex(i)
+                    self._combo_updating = False
+                    return
+        self.config_combo.setCurrentIndex(0)
+        self._combo_updating = False
+
+    def on_config_selected(self, index):
+        if self._combo_updating:
+            return
+        if index <= 0:
+            return
+        filepath = self.config_combo.itemData(index)
+        if not filepath or filepath == self.current_json_path:
+            return
+
+        if self._is_dirty():
+            reply = QMessageBox.question(
+                self, "未保存的改动",
+                "当前配置有未保存的改动，是否先保存？",
+                QMessageBox.StandardButton.Save |
+                QMessageBox.StandardButton.Discard |
+                QMessageBox.StandardButton.Cancel,
+            )
+            if reply == QMessageBox.StandardButton.Cancel:
+                self._sync_combo()  # 恢复选中项
+                return
+            if reply == QMessageBox.StandardButton.Save:
+                self._do_save()
+
+        self._load_file(filepath, silent=True)
+
+    # ──────────────────────────────────────────────────────────
+    # 脏数据检测
+    # ──────────────────────────────────────────────────────────
+
+    def _is_dirty(self) -> bool:
+        if self.current_json_path is None:
+            return any(row.value_input.text() for row in self.rows)
+        try:
+            with open(self.current_json_path, "r", encoding="utf-8") as f:
+                disk_data = json.load(f)
+            return [row.get_data() for row in self.rows] != disk_data
+        except Exception:
+            return False
+
+    # ──────────────────────────────────────────────────────────
+    # 图片存储目录
+    # ──────────────────────────────────────────────────────────
 
     def get_image_dir(self):
         if self.current_json_path:
             return os.path.join(os.path.dirname(self.current_json_path), "images")
-        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "images")
+        return os.path.join(_SCRIPT_DIR, "images")
 
-    # --- 行管理 ---
+    # ──────────────────────────────────────────────────────────
+    # 行管理
+    # ──────────────────────────────────────────────────────────
 
     def add_row(self, data=None):
-        self.task_layout.takeAt(self.task_layout.count() - 1)  # 移除末尾弹簧
+        self.task_layout.takeAt(self.task_layout.count() - 1)
         row = TaskRow(self.task_layout, self.delete_row, self.get_image_dir)
         if data:
             row.set_data(data)
         self.rows.append(row)
-        self.task_layout.addStretch()  # 补回弹簧
+        self.task_layout.addStretch()
 
     def delete_row(self, row_widget):
         if row_widget in self.rows:
             self.rows.remove(row_widget)
             row_widget.deleteLater()
 
-    # --- 配置存取 ---
+    # ──────────────────────────────────────────────────────────
+    # 配置存取
+    # ──────────────────────────────────────────────────────────
 
-    def save_config(self):
-        tasks = [row.get_data() for row in self.rows]
-        if not tasks:
-            QMessageBox.warning(self, "警告", "没有可保存的配置")
-            return
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "保存配置",
-            self.current_json_path or os.getcwd(),
-            "JSON Files (*.json);;Text Files (*.txt)"
-        )
-        if filename:
-            try:
-                with open(filename, 'w', encoding='utf-8') as f:
-                    json.dump(tasks, f, indent=4, ensure_ascii=False)
-                self.current_json_path = filename
-                QMessageBox.information(self, "成功", "配置已保存！")
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"保存失败: {e}")
-
-    def load_config(self):
-        filename, _ = QFileDialog.getOpenFileName(
-            self, "导入配置", os.getcwd(), "JSON Files (*.json);;Text Files (*.txt)"
-        )
-        if not filename:
-            return
+    def _load_file(self, filepath: str, silent: bool = False):
+        """内部加载逻辑，不弹成功提示（silent=True）"""
         try:
-            with open(filename, 'r', encoding='utf-8') as f:
+            with open(filepath, "r", encoding="utf-8") as f:
                 tasks = json.load(f)
             if not isinstance(tasks, list):
                 raise ValueError("文件格式不正确")
             for row in self.rows:
                 row.deleteLater()
             self.rows.clear()
-            self.current_json_path = filename
+            self.current_json_path = filepath
             for task in tasks:
                 self.add_row(task)
-            QMessageBox.information(self, "成功", f"成功导入 {len(tasks)} 条指令！")
+            self.prefs["last_config"] = filepath
+            save_prefs(self.prefs)
+            self.setWindowTitle(
+                f"不高兴就喝水 RPA — {os.path.basename(filepath)}"
+            )
+            if not silent:
+                QMessageBox.information(self, "成功", f"成功导入 {len(tasks)} 条指令！")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"导入失败: {e}")
+            QMessageBox.critical(self, "错误", f"加载失败: {e}")
 
-    # --- 任务执行 ---
+    def _do_save(self):
+        """静默保存到 current_json_path（已有路径时不弹对话框）"""
+        if not self.current_json_path:
+            self.save_config()
+            return
+        tasks = [row.get_data() for row in self.rows]
+        try:
+            with open(self.current_json_path, "w", encoding="utf-8") as f:
+                json.dump(tasks, f, indent=4, ensure_ascii=False)
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"保存失败: {e}")
+
+    def save_config(self):
+        tasks = [row.get_data() for row in self.rows]
+        if not tasks:
+            QMessageBox.warning(self, "警告", "没有可保存的配置")
+            return
+        default_dir = self.prefs["configs_dir"]
+        default_path = (
+            self.current_json_path
+            if self.current_json_path
+            else os.path.join(default_dir, "新配置.json")
+        )
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "保存配置", default_path, "JSON Files (*.json);;Text Files (*.txt)"
+        )
+        if filename:
+            try:
+                with open(filename, "w", encoding="utf-8") as f:
+                    json.dump(tasks, f, indent=4, ensure_ascii=False)
+                self.current_json_path = filename
+                self.prefs["last_config"] = filename
+                save_prefs(self.prefs)
+                self.setWindowTitle(
+                    f"不高兴就喝水 RPA — {os.path.basename(filename)}"
+                )
+                # 如果保存到了 configs_dir，刷新下拉框
+                if os.path.dirname(filename) == self.prefs["configs_dir"]:
+                    self.scan_configs()
+                else:
+                    self._sync_combo()
+                QMessageBox.information(self, "成功", "配置已保存！")
+            except Exception as e:
+                QMessageBox.critical(self, "错误", f"保存失败: {e}")
+
+    def load_config_any(self):
+        """从任意位置导入 JSON（兼容旧的"导入配置"功能）"""
+        if self._is_dirty():
+            reply = QMessageBox.question(
+                self, "未保存的改动",
+                "当前配置有未保存的改动，是否先保存？",
+                QMessageBox.StandardButton.Save |
+                QMessageBox.StandardButton.Discard |
+                QMessageBox.StandardButton.Cancel,
+            )
+            if reply == QMessageBox.StandardButton.Cancel:
+                return
+            if reply == QMessageBox.StandardButton.Save:
+                self._do_save()
+
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "导入配置", self.prefs["configs_dir"],
+            "JSON Files (*.json);;Text Files (*.txt)"
+        )
+        if filename:
+            self._load_file(filename)
+            self._sync_combo()
+
+    # ──────────────────────────────────────────────────────────
+    # 任务执行
+    # ──────────────────────────────────────────────────────────
 
     def start_task(self):
+        if self.engine.is_running:
+            return
         tasks = []
         for row in self.rows:
             data = row.get_data()
-            if not data['value']:
+            if not data["value"]:
                 QMessageBox.warning(self, "警告", "请检查有空参数的指令！")
                 return
             tasks.append(data)
@@ -714,7 +918,6 @@ class RPAWindow(QMainWindow):
         self.log_area.append(msg)
 
     def nativeEvent(self, event_type, message):
-        """拦截 Windows 消息，处理全局热键 Ctrl+Shift+G"""
         if event_type == b"windows_generic_MSG":
             msg = ctypes.wintypes.MSG.from_address(int(message))
             if msg.message == _WM_HOTKEY and msg.wParam == _HOTKEY_ID:

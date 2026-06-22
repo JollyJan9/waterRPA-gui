@@ -1,0 +1,5 @@
+prefs.json
+images/
+configs/
+__pycache__/
+*.pyc
