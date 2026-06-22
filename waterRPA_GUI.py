@@ -2,6 +2,8 @@ import sys
 import os
 import time
 import json
+import ctypes
+import ctypes.wintypes
 import pyautogui
 import pyperclip
 import traceback
@@ -11,6 +13,13 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                QFileDialog, QTextEdit, QMessageBox, QFrame)
 from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QPoint
 from PySide6.QtGui import QPixmap, QDrag
+
+# Windows 全局热键常量
+_MOD_CONTROL = 0x0002
+_MOD_SHIFT   = 0x0004
+_VK_G        = 0x47
+_HOTKEY_ID   = 1
+_WM_HOTKEY   = 0x0312
 
 # 全局：记录当前正在拖拽的行
 _dragging_row = None
@@ -558,7 +567,7 @@ class RPAWindow(QMainWindow):
         self.loop_check.addItems(["执行一次", "循环执行"])
         top_bar.addWidget(self.loop_check)
 
-        self.start_btn = QPushButton("▶ 开始运行")
+        self.start_btn = QPushButton("▶ 开始运行  Ctrl+Shift+G")
         self.start_btn.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
         self.start_btn.clicked.connect(self.start_task)
         top_bar.addWidget(self.start_btn)
@@ -592,6 +601,11 @@ class RPAWindow(QMainWindow):
 
         # 默认添加一行
         self.add_row()
+
+        # 注册全局热键 Ctrl+Shift+G
+        ctypes.windll.user32.RegisterHotKey(
+            int(self.winId()), _HOTKEY_ID, _MOD_CONTROL | _MOD_SHIFT, _VK_G
+        )
 
     # --- 图片存储目录 ---
 
@@ -699,7 +713,17 @@ class RPAWindow(QMainWindow):
     def log(self, msg):
         self.log_area.append(msg)
 
+    def nativeEvent(self, event_type, message):
+        """拦截 Windows 消息，处理全局热键 Ctrl+Shift+G"""
+        if event_type == b"windows_generic_MSG":
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            if msg.message == _WM_HOTKEY and msg.wParam == _HOTKEY_ID:
+                self.start_task()
+                return True, 0
+        return super().nativeEvent(event_type, message)
+
     def closeEvent(self, event):
+        ctypes.windll.user32.UnregisterHotKey(int(self.winId()), _HOTKEY_ID)
         if self.worker and self.worker.isRunning():
             self.engine.stop()
             self.worker.quit()
