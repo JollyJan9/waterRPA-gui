@@ -1033,6 +1033,10 @@ class RPAWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    icon_path = os.path.join(_SCRIPT_DIR, "icon.svg")
+    if os.path.exists(icon_path):
+        from PySide6.QtGui import QIcon
+        app.setWindowIcon(QIcon(icon_path))
     window = RPAWindow()
     window.show()
     sys.exit(app.exec())
