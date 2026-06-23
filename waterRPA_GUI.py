@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                QPushButton, QLabel, QComboBox, QLineEdit, QScrollArea,
                                QFileDialog, QTextEdit, QMessageBox, QFrame)
 from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QPoint
-from PySide6.QtGui import QPixmap, QDrag
+from PySide6.QtGui import QPixmap, QDrag, QCursor
 
 # --------------------
 # Windows 全局热键常量
@@ -917,10 +917,26 @@ class RPAWindow(QMainWindow):
     def log(self, msg):
         self.log_area.append(msg)
 
+    def _move_to_cursor_screen(self):
+        """将窗口移动到鼠标当前所在的屏幕中央"""
+        cursor_pos = QCursor.pos()
+        for screen in QApplication.screens():
+            if screen.geometry().contains(cursor_pos):
+                sg = screen.geometry()
+                w, h = self.width(), self.height()
+                self.move(
+                    sg.x() + (sg.width() - w) // 2,
+                    sg.y() + (sg.height() - h) // 2,
+                )
+                break
+
     def nativeEvent(self, event_type, message):
         if event_type == b"windows_generic_MSG":
             msg = ctypes.wintypes.MSG.from_address(int(message))
             if msg.message == _WM_HOTKEY and msg.wParam == _HOTKEY_ID:
+                self._move_to_cursor_screen()
+                self.showNormal()
+                self.activateWindow()
                 self.start_task()
                 return True, 0
         return super().nativeEvent(event_type, message)
