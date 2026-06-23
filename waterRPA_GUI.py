@@ -1032,11 +1032,15 @@ class RPAWindow(QMainWindow):
 
 
 def main():
+    # 让 Windows 任务栏使用自定义图标而非 python.exe 图标
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("waterRPA.app.1")
+
     app = QApplication(sys.argv)
     icon_path = os.path.join(_SCRIPT_DIR, "icon.svg")
     if os.path.exists(icon_path):
         from PySide6.QtGui import QIcon
-        app.setWindowIcon(QIcon(icon_path))
+        icon = QIcon(icon_path)
+        app.setWindowIcon(icon)
     window = RPAWindow()
     window.show()
     sys.exit(app.exec())
