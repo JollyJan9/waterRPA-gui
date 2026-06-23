@@ -67,6 +67,7 @@ def load_image(path):
 # --------------------
 
 def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
+    """返回 True=成功执行，False=超时跳过"""
     start_time = time.time()
     pil_img = load_image(img)
 
@@ -74,12 +75,12 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
         while True:
             if timeout and (time.time() - start_time > timeout):
                 print(f"等待图片 {img} 超时 ({timeout}秒)")
-                return
+                return False
             try:
                 location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.9)
                 if location is not None:
                     pyautogui.click(location.x, location.y, clicks=clickTimes, interval=0.2, duration=0.2, button=lOrR)
-                    break
+                    return True
             except pyautogui.ImageNotFoundException:
                 pass
             print("未找到匹配图片,0.1秒后重试")
@@ -88,7 +89,7 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
         while True:
             if timeout and (time.time() - start_time > timeout):
                 print(f"等待图片 {img} 超时 ({timeout}秒)")
-                return
+                return False
             try:
                 location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.9)
                 if location is not None:
@@ -101,7 +102,7 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
         while i < reTry + 1:
             if timeout and (time.time() - start_time > timeout):
                 print(f"操作超时 ({timeout}秒)")
-                return
+                return False
             try:
                 location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.9)
                 if location is not None:
@@ -111,19 +112,21 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
             except pyautogui.ImageNotFoundException:
                 pass
             time.sleep(0.1)
+    return True
 
 def mouseMove(img, reTry, timeout=60):
+    """返回 True=成功执行，False=超时跳过"""
     start_time = time.time()
     pil_img = load_image(img)
     while True:
         if timeout and (time.time() - start_time > timeout):
             print(f"等待图片 {img} 超时 ({timeout}秒)")
-            return
+            return False
         try:
             location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.9)
             if location is not None:
                 pyautogui.moveTo(location.x, location.y, duration=0.2)
-                break
+                return True
         except pyautogui.ImageNotFoundException:
             pass
         print("未找到匹配图片,0.1秒后重试")
@@ -138,7 +141,8 @@ class RPAEngine:
         self.stop_requested = True
         self.is_running = False
 
-    def run_tasks(self, tasks, loop_forever=False, callback_msg=None):
+    def run_tasks(self, tasks, loop_forever=False, callback_msg=None,
+                  skip_enabled=False, default_skip_timeout=5.0):
         self.is_running = True
         self.stop_requested = False
         try:
@@ -147,21 +151,40 @@ class RPAEngine:
                     if self.stop_requested:
                         if callback_msg: callback_msg("任务已停止")
                         return
-                    cmd_type = task.get("type")
+                    cmd_type  = task.get("type")
                     cmd_value = task.get("value")
-                    retry = task.get("retry", 1)
+                    retry     = task.get("retry", 1)
+
+                    # 计算本步有效超时：skip开启时用per-step值（或默认），否则60s兜底
+                    if skip_enabled:
+                        st = task.get("skip_timeout")
+                        effective_timeout = float(st) if st is not None else default_skip_timeout
+                    else:
+                        effective_timeout = 60
+
                     if callback_msg:
                         callback_msg(f"执行步骤 {idx+1}: 类型={cmd_type}, 内容={cmd_value}")
 
+                    skipped = False  # 标记本步是否被跳过
+
                     if cmd_type == 1.0:
-                        mouseClick(1, "left", cmd_value, retry)
-                        if callback_msg: callback_msg(f"单击左键: {cmd_value}")
+                        ok = mouseClick(1, "left", cmd_value, retry, timeout=effective_timeout)
+                        if ok:
+                            if callback_msg: callback_msg(f"单击左键: {cmd_value}")
+                        else:
+                            skipped = True
                     elif cmd_type == 2.0:
-                        mouseClick(2, "left", cmd_value, retry)
-                        if callback_msg: callback_msg(f"双击左键: {cmd_value}")
+                        ok = mouseClick(2, "left", cmd_value, retry, timeout=effective_timeout)
+                        if ok:
+                            if callback_msg: callback_msg(f"双击左键: {cmd_value}")
+                        else:
+                            skipped = True
                     elif cmd_type == 3.0:
-                        mouseClick(1, "right", cmd_value, retry)
-                        if callback_msg: callback_msg(f"右键单击: {cmd_value}")
+                        ok = mouseClick(1, "right", cmd_value, retry, timeout=effective_timeout)
+                        if ok:
+                            if callback_msg: callback_msg(f"右键单击: {cmd_value}")
+                        else:
+                            skipped = True
                     elif cmd_type == 4.0:
                         pyperclip.copy(str(cmd_value))
                         pyautogui.hotkey('ctrl', 'v')
@@ -181,8 +204,11 @@ class RPAEngine:
                         pyautogui.hotkey(*keys)
                         if callback_msg: callback_msg(f"按键组合: {cmd_value}")
                     elif cmd_type == 8.0:
-                        mouseMove(cmd_value, retry)
-                        if callback_msg: callback_msg(f"鼠标悬停: {cmd_value}")
+                        ok = mouseMove(cmd_value, retry, timeout=effective_timeout)
+                        if ok:
+                            if callback_msg: callback_msg(f"鼠标悬停: {cmd_value}")
+                        else:
+                            skipped = True
                     elif cmd_type == 9.0:
                         path = str(cmd_value)
                         if os.path.isdir(path):
@@ -194,6 +220,9 @@ class RPAEngine:
                                 filename += '.png'
                         pyautogui.screenshot(filename)
                         if callback_msg: callback_msg(f"截图已保存: {filename}")
+
+                    if skipped and callback_msg:
+                        callback_msg(f"⏭ 步骤 {idx+1} 未找到目标，已跳过")
 
                 if not loop_forever:
                     break
@@ -377,6 +406,12 @@ class TaskRow(QFrame):
         self.retry_input.setFixedWidth(46)
         row_layout.addWidget(self.retry_input)
 
+        self.skip_timeout_input = QLineEdit()
+        self.skip_timeout_input.setPlaceholderText("跳过(秒)")
+        self.skip_timeout_input.setFixedWidth(62)
+        self.skip_timeout_input.setToolTip("自动跳过开启时，超过此秒数未找到目标则跳过（留空用全局默认值）")
+        row_layout.addWidget(self.skip_timeout_input)
+
         del_btn = QPushButton("✕")
         del_btn.setStyleSheet("color: red; font-weight: bold;")
         del_btn.setFixedWidth(26)
@@ -490,16 +525,19 @@ class TaskRow(QFrame):
         cmd_type = data.get("type")
         value = data.get("value", "")
         retry = data.get("retry", 1)
+        skip_timeout = data.get("skip_timeout", None)
         if cmd_type in CMD_TYPES_REV:
             self.type_combo.setCurrentText(CMD_TYPES_REV[cmd_type])
         self.value_input.setText(str(value))
         self.retry_input.setText(str(retry))
+        self.skip_timeout_input.setText(str(skip_timeout) if skip_timeout is not None else "")
         if cmd_type in IMAGE_TYPES:
             self.thumbnail.update_image(str(value))
 
     def get_data(self):
         cmd_type = CMD_TYPES[self.type_combo.currentText()]
         value = self.value_input.text()
+        skip_timeout = None
         try:
             if cmd_type in [5.0, 6.0] and not value:
                 value = "0"
@@ -508,23 +546,32 @@ class TaskRow(QFrame):
                 retry_text = self.retry_input.text()
                 if retry_text:
                     retry = int(retry_text)
+            st_text = self.skip_timeout_input.text().strip()
+            if st_text:
+                skip_timeout = float(st_text)
         except ValueError:
             pass
-        return {"type": cmd_type, "value": value, "retry": retry}
+        return {"type": cmd_type, "value": value, "retry": retry, "skip_timeout": skip_timeout}
 
 
 class WorkerThread(QThread):
     log_signal = Signal(str)
     finished_signal = Signal()
 
-    def __init__(self, engine, tasks, loop_forever):
+    def __init__(self, engine, tasks, loop_forever, skip_enabled=False, default_skip_timeout=5.0):
         super().__init__()
         self.engine = engine
         self.tasks = tasks
         self.loop_forever = loop_forever
+        self.skip_enabled = skip_enabled
+        self.default_skip_timeout = default_skip_timeout
 
     def run(self):
-        self.engine.run_tasks(self.tasks, self.loop_forever, self.log_callback)
+        self.engine.run_tasks(
+            self.tasks, self.loop_forever, self.log_callback,
+            skip_enabled=self.skip_enabled,
+            default_skip_timeout=self.default_skip_timeout,
+        )
         self.finished_signal.emit()
 
     def log_callback(self, msg):
@@ -569,6 +616,22 @@ class RPAWindow(QMainWindow):
         self.import_btn.setToolTip("从任意位置导入 JSON 配置文件")
         self.import_btn.clicked.connect(self.load_config_any)
         top_bar.addWidget(self.import_btn)
+
+        # 自动跳过开关
+        self.skip_btn = QPushButton("⏭ 自动跳过: 关")
+        self.skip_btn.setCheckable(True)
+        self.skip_btn.setChecked(False)
+        self.skip_btn.setToolTip("开启后，步骤超时未找到目标将自动跳过继续执行")
+        self.skip_btn.clicked.connect(self._on_skip_toggle)
+        self._update_skip_btn_style()
+        top_bar.addWidget(self.skip_btn)
+
+        top_bar.addWidget(QLabel("默认跳过超时:"))
+        self.skip_timeout_global = QLineEdit("5")
+        self.skip_timeout_global.setFixedWidth(40)
+        self.skip_timeout_global.setToolTip("全局默认跳过等待秒数（步骤未单独设置时使用）")
+        top_bar.addWidget(self.skip_timeout_global)
+        top_bar.addWidget(QLabel("秒"))
 
         top_bar.addStretch()
 
@@ -896,7 +959,14 @@ class RPAWindow(QMainWindow):
         self.add_btn.setEnabled(False)
 
         loop = self.loop_check.currentText() == "循环执行"
-        self.worker = WorkerThread(self.engine, tasks, loop)
+        skip_on = self.skip_btn.isChecked()
+        try:
+            default_skip_t = float(self.skip_timeout_global.text() or "5")
+        except ValueError:
+            default_skip_t = 5.0
+        self.worker = WorkerThread(self.engine, tasks, loop,
+                                   skip_enabled=skip_on,
+                                   default_skip_timeout=default_skip_t)
         self.worker.log_signal.connect(self.log)
         self.worker.finished_signal.connect(self.on_finished)
         self.worker.start()
@@ -916,6 +986,17 @@ class RPAWindow(QMainWindow):
 
     def log(self, msg):
         self.log_area.append(msg)
+
+    def _on_skip_toggle(self):
+        self._update_skip_btn_style()
+
+    def _update_skip_btn_style(self):
+        if self.skip_btn.isChecked():
+            self.skip_btn.setText("⏭ 自动跳过: 开")
+            self.skip_btn.setStyleSheet("background-color: #FF9800; color: white; font-weight: bold;")
+        else:
+            self.skip_btn.setText("⏭ 自动跳过: 关")
+            self.skip_btn.setStyleSheet("")
 
     def _move_to_cursor_screen(self):
         """将窗口移动到鼠标当前所在的屏幕中央"""
