@@ -311,15 +311,13 @@ class ImagePathLineEdit(QLineEdit):
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_V and (event.modifiers() & Qt.ControlModifier):
-            # 仅对图片类操作步骤拦截
-            from PySide6.QtWidgets import QApplication as _App
             cmd_type = CMD_TYPES[self.task_row.type_combo.currentText()]
             if cmd_type in IMAGE_TYPES:
-                clipboard = _App.clipboard()
-                mime = clipboard.mimeData()
-                if mime.hasImage():
-                    self.task_row.paste_from_clipboard()
+                # 图片类步骤：无论剪贴板格式如何，都交给 paste_from_clipboard 处理
+                if self.task_row.paste_from_clipboard():
                     return
+                # paste_from_clipboard 未找到图片时不干扰用户
+                return
         super().keyPressEvent(event)
 
 
@@ -504,21 +502,23 @@ class TaskRow(QFrame):
             self.value_input.setPlaceholderText("保存目录 (如 D:\\Screenshots)")
 
     def paste_from_clipboard(self):
+        """尝试从剪贴板粘贴图片，成功返回 True，否则返回 False"""
         clipboard = QApplication.clipboard()
         mime = clipboard.mimeData()
 
-        if mime.hasImage():
-            q_image = clipboard.image()
-            if not q_image.isNull():
-                save_dir = self._get_image_dir()
-                os.makedirs(save_dir, exist_ok=True)
-                ts = time.strftime("%Y%m%d_%H%M%S_%f")[:19]
-                filepath = os.path.join(save_dir, f"paste_{ts}.png")
-                q_image.save(filepath)
-                self.value_input.setText(filepath)
-                self.thumbnail.update_image(filepath)
-                return
+        # 1. 先尝试直接获取图片数据（Win+Shift+S、PrtScn、复制图片内容等）
+        q_image = clipboard.image()
+        if not q_image.isNull():
+            save_dir = self._get_image_dir()
+            os.makedirs(save_dir, exist_ok=True)
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            filepath = os.path.join(save_dir, f"paste_{ts}.png")
+            q_image.save(filepath)
+            self.value_input.setText(filepath)
+            self.thumbnail.update_image(filepath)
+            return True
 
+        # 2. 从资源管理器复制文件（Ctrl+C 文件）时走 URL 格式
         if mime.hasUrls():
             for url in mime.urls():
                 if url.isLocalFile():
@@ -526,7 +526,9 @@ class TaskRow(QFrame):
                     if path.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp')):
                         self.value_input.setText(path)
                         self.thumbnail.update_image(path)
-                        return
+                        return True
+
+        return False
 
     def select_file(self):
         cmd_type = CMD_TYPES[self.type_combo.currentText()]
