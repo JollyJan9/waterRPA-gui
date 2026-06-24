@@ -10,7 +10,7 @@ import traceback
 from PIL import Image
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QComboBox, QLineEdit, QScrollArea,
-                               QFileDialog, QTextEdit, QMessageBox, QFrame)
+                               QFileDialog, QTextEdit, QMessageBox, QFrame, QInputDialog)
 from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QPoint
 from PySide6.QtGui import QPixmap, QDrag, QCursor
 
@@ -631,6 +631,11 @@ class RPAWindow(QMainWindow):
         self.add_btn.clicked.connect(self.add_row)
         top_bar.addWidget(self.add_btn)
 
+        self.new_btn = QPushButton("📄 新建")
+        self.new_btn.setToolTip("新建一个空配置文件")
+        self.new_btn.clicked.connect(self.new_config)
+        top_bar.addWidget(self.new_btn)
+
         self.save_btn = QPushButton("💾 保存")
         self.save_btn.clicked.connect(self.save_config)
         top_bar.addWidget(self.save_btn)
@@ -828,11 +833,26 @@ class RPAWindow(QMainWindow):
 
     def _is_dirty(self) -> bool:
         if self.current_json_path is None:
-            return any(row.value_input.text() for row in self.rows)
+            return bool(self.rows)
         try:
             with open(self.current_json_path, "r", encoding="utf-8") as f:
-                disk_data = json.load(f)
-            return [row.get_data() for row in self.rows] != disk_data
+                raw = json.load(f)
+            if isinstance(raw, list):
+                disk_tasks = raw
+                disk_skip_enabled = False
+                disk_skip_timeout = "5"
+            elif isinstance(raw, dict) and "tasks" in raw:
+                disk_tasks = raw["tasks"]
+                disk_skip_enabled = raw.get("skip_enabled", False)
+                disk_skip_timeout = str(raw.get("skip_timeout_global", "5"))
+            else:
+                return False
+            cur = self._build_config_dict()
+            return (
+                cur["tasks"] != disk_tasks
+                or cur["skip_enabled"] != disk_skip_enabled
+                or cur["skip_timeout_global"] != disk_skip_timeout
+            )
         except Exception:
             return False
 
@@ -867,16 +887,37 @@ class RPAWindow(QMainWindow):
     # ──────────────────────────────────────────────────────────
 
     def _load_file(self, filepath: str, silent: bool = False):
-        """内部加载逻辑，不弹成功提示（silent=True）"""
+        """内部加载逻辑，不弹成功提示（silent=True）。
+        支持两种格式：
+          旧格式: [task, ...]
+          新格式: {"skip_enabled": bool, "skip_timeout_global": str, "tasks": [...]}
+        """
         try:
             with open(filepath, "r", encoding="utf-8") as f:
-                tasks = json.load(f)
-            if not isinstance(tasks, list):
+                raw = json.load(f)
+
+            if isinstance(raw, list):
+                # 旧格式：纯列表，跳过设置用默认值
+                tasks = raw
+                skip_enabled = False
+                skip_timeout_global = "5"
+            elif isinstance(raw, dict) and "tasks" in raw:
+                tasks = raw["tasks"]
+                skip_enabled = raw.get("skip_enabled", False)
+                skip_timeout_global = str(raw.get("skip_timeout_global", "5"))
+            else:
                 raise ValueError("文件格式不正确")
+
             for row in self.rows:
                 row.deleteLater()
             self.rows.clear()
             self.current_json_path = filepath
+
+            # 同步跳过设置到 UI
+            self.skip_btn.setChecked(skip_enabled)
+            self._update_skip_btn_style()
+            self.skip_timeout_global.setText(skip_timeout_global)
+
             for task in tasks:
                 self.add_row(task)
             self.prefs["last_config"] = filepath
@@ -889,21 +930,29 @@ class RPAWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "错误", f"加载失败: {e}")
 
+    def _build_config_dict(self) -> dict:
+        """构建当前配置的完整字典（包含跳过设置）"""
+        return {
+            "skip_enabled": self.skip_btn.isChecked(),
+            "skip_timeout_global": self.skip_timeout_global.text() or "5",
+            "tasks": [row.get_data() for row in self.rows],
+        }
+
     def _do_save(self):
         """静默保存到 current_json_path（已有路径时不弹对话框）"""
         if not self.current_json_path:
             self.save_config()
             return
-        tasks = [row.get_data() for row in self.rows]
+        data = self._build_config_dict()
         try:
             with open(self.current_json_path, "w", encoding="utf-8") as f:
-                json.dump(tasks, f, indent=4, ensure_ascii=False)
+                json.dump(data, f, indent=4, ensure_ascii=False)
         except Exception as e:
             QMessageBox.critical(self, "错误", f"保存失败: {e}")
 
     def save_config(self):
-        tasks = [row.get_data() for row in self.rows]
-        if not tasks:
+        data = self._build_config_dict()
+        if not data["tasks"]:
             QMessageBox.warning(self, "警告", "没有可保存的配置")
             return
         default_dir = self.prefs["configs_dir"]
@@ -918,14 +967,13 @@ class RPAWindow(QMainWindow):
         if filename:
             try:
                 with open(filename, "w", encoding="utf-8") as f:
-                    json.dump(tasks, f, indent=4, ensure_ascii=False)
+                    json.dump(data, f, indent=4, ensure_ascii=False)
                 self.current_json_path = filename
                 self.prefs["last_config"] = filename
                 save_prefs(self.prefs)
                 self.setWindowTitle(
                     f"不高兴就喝水 RPA — {os.path.basename(filename)}"
                 )
-                # 如果保存到了 configs_dir，刷新下拉框
                 if os.path.dirname(filename) == self.prefs["configs_dir"]:
                     self.scan_configs()
                 else:
@@ -956,6 +1004,63 @@ class RPAWindow(QMainWindow):
         if filename:
             self._load_file(filename)
             self._sync_combo()
+
+    def new_config(self):
+        """新建空配置：询问保存 → 输入文件名 → 创建并切换"""
+        if self._is_dirty():
+            reply = QMessageBox.question(
+                self, "未保存的改动",
+                "当前配置有未保存的改动，是否先保存？",
+                QMessageBox.StandardButton.Save |
+                QMessageBox.StandardButton.Discard |
+                QMessageBox.StandardButton.Cancel,
+            )
+            if reply == QMessageBox.StandardButton.Cancel:
+                return
+            if reply == QMessageBox.StandardButton.Save:
+                self._do_save()
+
+        configs_dir = self.prefs.get("configs_dir", _SCRIPT_DIR)
+        name, ok = QInputDialog.getText(
+            self, "新建配置", "请输入配置文件名（无需填写 .json 后缀）："
+        )
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        if not name.endswith(".json"):
+            name += ".json"
+        filepath = os.path.join(configs_dir, name)
+        if os.path.exists(filepath):
+            reply = QMessageBox.question(
+                self, "文件已存在",
+                f""{name}" 已存在，是否覆盖（会清空内容）？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        # 写入空配置
+        empty = {"skip_enabled": False, "skip_timeout_global": "5", "tasks": []}
+        try:
+            os.makedirs(configs_dir, exist_ok=True)
+            with open(filepath, "w", encoding="utf-8") as f:
+                json.dump(empty, f, indent=4, ensure_ascii=False)
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"创建失败: {e}")
+            return
+
+        # 清空当前行、切换到新配置
+        for row in self.rows:
+            row.deleteLater()
+        self.rows.clear()
+        self.current_json_path = filepath
+        self.skip_btn.setChecked(False)
+        self._update_skip_btn_style()
+        self.skip_timeout_global.setText("5")
+        self.prefs["last_config"] = filepath
+        save_prefs(self.prefs)
+        self.setWindowTitle(f"不高兴就喝水 RPA — {name}")
+        self.scan_configs()
 
     # ──────────────────────────────────────────────────────────
     # 任务执行
