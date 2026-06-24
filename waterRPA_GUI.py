@@ -267,7 +267,7 @@ class ThumbnailLabel(QLabel):
         )
         self.setText("🖼")
         self.setFocusPolicy(Qt.ClickFocus)
-        self.setToolTip("点击此处后按 Ctrl+V 可粘贴剪贴板中的图片")
+        self.setToolTip("图片预览（在路径框内按 Ctrl+V 可粘贴剪贴板图片）")
 
     def update_image(self, path):
         if path and os.path.exists(path):
@@ -289,7 +289,7 @@ class ThumbnailLabel(QLabel):
         self.setStyleSheet(
             "border: 1px dashed #bbb; background: #f5f5f5; border-radius: 3px; color: #bbb; font-size: 18px;"
         )
-        self.setToolTip("点击此处后按 Ctrl+V 可粘贴剪贴板中的图片")
+        self.setToolTip("图片预览（在路径框内按 Ctrl+V 可粘贴剪贴板图片）")
 
     def mousePressEvent(self, event):
         self.setFocus()
@@ -300,6 +300,27 @@ class ThumbnailLabel(QLabel):
             self.task_row.paste_from_clipboard()
         else:
             super().keyPressEvent(event)
+
+
+class ImagePathLineEdit(QLineEdit):
+    """路径输入框：Ctrl+V 时如剪贴板含图片则自动保存并填路径，否则正常粘贴文字"""
+
+    def __init__(self, task_row):
+        super().__init__()
+        self.task_row = task_row
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_V and (event.modifiers() & Qt.ControlModifier):
+            # 仅对图片类操作步骤拦截
+            from PySide6.QtWidgets import QApplication as _App
+            cmd_type = CMD_TYPES[self.task_row.type_combo.currentText()]
+            if cmd_type in IMAGE_TYPES:
+                clipboard = _App.clipboard()
+                mime = clipboard.mimeData()
+                if mime.hasImage():
+                    self.task_row.paste_from_clipboard()
+                    return
+        super().keyPressEvent(event)
 
 
 class DragHandle(QLabel):
@@ -390,8 +411,8 @@ class TaskRow(QFrame):
         self.thumbnail = ThumbnailLabel(self)
         row_layout.addWidget(self.thumbnail)
 
-        self.value_input = QLineEdit()
-        self.value_input.setPlaceholderText("图片路径（或点缩略图后 Ctrl+V 粘贴）")
+        self.value_input = ImagePathLineEdit(self)
+        self.value_input.setPlaceholderText("图片路径（Ctrl+V 粘贴图片）")
         self.value_input.textChanged.connect(self._on_value_changed)
         row_layout.addWidget(self.value_input)
 
@@ -459,7 +480,7 @@ class TaskRow(QFrame):
             self.file_btn.setVisible(True)
             self.file_btn.setText("选择图片")
             self.retry_input.setVisible(True)
-            self.value_input.setPlaceholderText("图片路径（或点缩略图后 Ctrl+V 粘贴）")
+            self.value_input.setPlaceholderText("图片路径（Ctrl+V 粘贴图片）")
         elif cmd_type == 4.0:
             self.file_btn.setVisible(False)
             self.retry_input.setVisible(False)
