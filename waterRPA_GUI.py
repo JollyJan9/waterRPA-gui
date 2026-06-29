@@ -389,8 +389,9 @@ class TaskContainer(QWidget):
 
         while self._task_layout.count():
             self._task_layout.takeAt(0)
-        for row in self._rows:
+        for i, row in enumerate(self._rows):
             self._task_layout.addWidget(row)
+            row.index_label.setText(str(i + 1))
         self._task_layout.addStretch()
 
         event.acceptProposedAction()
@@ -411,6 +412,12 @@ class TaskRow(QFrame):
         self._handle.mousePressEvent = self._drag_press
         self._handle.mouseMoveEvent = self._drag_move
         row_layout.addWidget(self._handle)
+
+        self.index_label = QLabel("--")
+        self.index_label.setFixedWidth(24)
+        self.index_label.setAlignment(Qt.AlignCenter)
+        self.index_label.setStyleSheet("color: #999; font-size: 11px;")
+        row_layout.addWidget(self.index_label)
 
         self.type_combo = QComboBox()
         self.type_combo.addItems(list(CMD_TYPES.keys()))
@@ -889,6 +896,11 @@ class RPAWindow(QMainWindow):
     # 行管理
     # ──────────────────────────────────────────────────────────
 
+    def _refresh_indices(self):
+        """刷新所有行的序号显示"""
+        for i, row in enumerate(self.rows):
+            row.index_label.setText(str(i + 1))
+
     def add_row(self, data=None):
         self.task_layout.takeAt(self.task_layout.count() - 1)
         row = TaskRow(self.task_layout, self.delete_row, self.get_image_dir)
@@ -896,11 +908,13 @@ class RPAWindow(QMainWindow):
             row.set_data(data)
         self.rows.append(row)
         self.task_layout.addStretch()
+        self._refresh_indices()
 
     def delete_row(self, row_widget):
         if row_widget in self.rows:
             self.rows.remove(row_widget)
             row_widget.deleteLater()
+            self._refresh_indices()
 
     # ──────────────────────────────────────────────────────────
     # 配置存取
