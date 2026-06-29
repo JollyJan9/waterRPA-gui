@@ -77,7 +77,7 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
                 print(f"等待图片 {img} 超时 ({timeout}秒)")
                 return False
             try:
-                location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.9)
+                location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.8)
                 if location is not None:
                     pyautogui.click(location.x, location.y, clicks=clickTimes, interval=0.2, duration=0.2, button=lOrR)
                     return True
@@ -91,7 +91,7 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
                 print(f"等待图片 {img} 超时 ({timeout}秒)")
                 return False
             try:
-                location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.9)
+                location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.8)
                 if location is not None:
                     pyautogui.click(location.x, location.y, clicks=clickTimes, interval=0.2, duration=0.2, button=lOrR)
             except pyautogui.ImageNotFoundException:
@@ -104,7 +104,7 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
                 print(f"操作超时 ({timeout}秒)")
                 return False
             try:
-                location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.9)
+                location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.8)
                 if location is not None:
                     pyautogui.click(location.x, location.y, clicks=clickTimes, interval=0.2, duration=0.2, button=lOrR)
                     print("重复")
@@ -123,7 +123,7 @@ def mouseMove(img, reTry, timeout=60):
             print(f"等待图片 {img} 超时 ({timeout}秒)")
             return False
         try:
-            location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.9)
+            location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.8)
             if location is not None:
                 pyautogui.moveTo(location.x, location.y, duration=0.2)
                 return True
