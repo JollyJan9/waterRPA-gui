@@ -10,7 +10,8 @@ import traceback
 from PIL import Image
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QComboBox, QLineEdit, QScrollArea,
-                               QFileDialog, QTextEdit, QMessageBox, QFrame, QInputDialog)
+                               QFileDialog, QTextEdit, QMessageBox, QFrame, QInputDialog,
+                               QCheckBox)
 from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QPoint
 from PySide6.QtGui import QPixmap, QDrag, QCursor
 
@@ -221,9 +222,15 @@ class RPAEngine:
                         pyautogui.screenshot(filename)
                         if callback_msg: callback_msg(f"截图已保存: {filename}")
 
-                    if skipped and callback_msg:
+                    if skipped:
                         img_name = os.path.basename(str(cmd_value))
-                        callback_msg(f"⏭ 步骤 {idx+1}「{img_name}」未找到，已跳过 → 后续依赖此步骤的步骤可能失败！")
+                        stop_on_fail = task.get("stop_on_fail", False)
+                        if stop_on_fail:
+                            if callback_msg:
+                                callback_msg(f"🛑 步骤 {idx+1}「{img_name}」未找到，该步骤标记为【必须】，任务终止！")
+                            return
+                        elif callback_msg:
+                            callback_msg(f"⏭ 步骤 {idx+1}「{img_name}」未找到，已跳过 → 后续依赖此步骤的步骤可能失败！")
 
                 if not loop_forever:
                     break
@@ -432,6 +439,11 @@ class TaskRow(QFrame):
         self.skip_timeout_input.setToolTip("自动跳过开启时，超过此秒数未找到目标则跳过（留空用全局默认值）")
         row_layout.addWidget(self.skip_timeout_input)
 
+        self.stop_on_fail_check = QCheckBox("必须")
+        self.stop_on_fail_check.setToolTip("勾选后：此步骤未找到目标时，立即停止整个任务（不会跳过继续执行）")
+        self.stop_on_fail_check.setStyleSheet("color: #c0392b; font-size: 11px;")
+        row_layout.addWidget(self.stop_on_fail_check)
+
         del_btn = QPushButton("✕")
         del_btn.setStyleSheet("color: red; font-weight: bold;")
         del_btn.setFixedWidth(26)
@@ -550,11 +562,13 @@ class TaskRow(QFrame):
         value = data.get("value", "")
         retry = data.get("retry", 1)
         skip_timeout = data.get("skip_timeout", None)
+        stop_on_fail = data.get("stop_on_fail", False)
         if cmd_type in CMD_TYPES_REV:
             self.type_combo.setCurrentText(CMD_TYPES_REV[cmd_type])
         self.value_input.setText(str(value))
         self.retry_input.setText(str(retry))
         self.skip_timeout_input.setText(str(skip_timeout) if skip_timeout is not None else "")
+        self.stop_on_fail_check.setChecked(bool(stop_on_fail))
         if cmd_type in IMAGE_TYPES:
             self.thumbnail.update_image(str(value))
 
@@ -575,7 +589,9 @@ class TaskRow(QFrame):
                 skip_timeout = float(st_text)
         except ValueError:
             pass
-        return {"type": cmd_type, "value": value, "retry": retry, "skip_timeout": skip_timeout}
+        stop_on_fail = self.stop_on_fail_check.isChecked()
+        return {"type": cmd_type, "value": value, "retry": retry,
+                "skip_timeout": skip_timeout, "stop_on_fail": stop_on_fail}
 
 
 class WorkerThread(QThread):
