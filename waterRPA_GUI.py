@@ -875,8 +875,16 @@ class RPAWindow(QMainWindow):
             else:
                 return False
             cur = self._build_config_dict()
+            # 比较时用默认值补全磁盘上缺失的字段，避免新增字段导致误判脏数据
+            TASK_DEFAULTS = {"stop_on_fail": False, "skip_timeout": None, "retry": 1}
+            def normalize(task):
+                t = dict(TASK_DEFAULTS)
+                t.update(task)
+                return t
+            cur_tasks_norm = [normalize(t) for t in cur["tasks"]]
+            disk_tasks_norm = [normalize(t) for t in disk_tasks]
             return (
-                cur["tasks"] != disk_tasks
+                cur_tasks_norm != disk_tasks_norm
                 or cur["skip_enabled"] != disk_skip_enabled
                 or cur["skip_timeout_global"] != disk_skip_timeout
             )
