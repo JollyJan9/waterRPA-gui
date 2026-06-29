@@ -222,7 +222,8 @@ class RPAEngine:
                         if callback_msg: callback_msg(f"截图已保存: {filename}")
 
                     if skipped and callback_msg:
-                        callback_msg(f"⏭ 步骤 {idx+1} 未找到目标，已跳过")
+                        img_name = os.path.basename(str(cmd_value))
+                        callback_msg(f"⏭ 步骤 {idx+1}「{img_name}」未找到，已跳过 → 后续依赖此步骤的步骤可能失败！")
 
                 if not loop_forever:
                     break
