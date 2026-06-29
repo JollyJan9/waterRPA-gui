@@ -230,7 +230,10 @@ class RPAEngine:
                                 callback_msg(f"🛑 步骤 {idx+1}「{img_name}」未找到，该步骤标记为【必须】，任务终止！")
                             return
                         elif callback_msg:
-                            callback_msg(f"⏭ 步骤 {idx+1}「{img_name}」未找到，已跳过 → 后续依赖此步骤的步骤可能失败！")
+                            callback_msg(f"⏭ 步骤 {idx+1}「{img_name}」未找到，已跳过")
+                    else:
+                        # 成功执行后加一个短暂间隔，给应用响应时间
+                        time.sleep(0.15)
 
                 if not loop_forever:
                     break
