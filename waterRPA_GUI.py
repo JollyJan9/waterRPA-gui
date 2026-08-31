@@ -11,8 +11,8 @@ from PIL import Image
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QComboBox, QLineEdit, QScrollArea,
                                QFileDialog, QTextEdit, QMessageBox, QFrame, QInputDialog,
-                               QCheckBox)
-from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QPoint
+                               QCheckBox, QButtonGroup)
+from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QPoint, QEvent
 from PySide6.QtGui import QPixmap, QDrag, QCursor
 
 # --------------------
@@ -34,6 +34,7 @@ def load_prefs() -> dict:
     defaults = {
         "configs_dir": os.path.join(_SCRIPT_DIR, "configs"),
         "last_config": None,
+        "config_order": [],
     }
     if os.path.exists(PREFS_PATH):
         try:
@@ -632,6 +633,124 @@ class WorkerThread(QThread):
 # 主窗口
 # --------------------
 
+# --------------------
+# 快速切换标签按钮样式（未选中 / 选中态由 :checked 伪状态区分）
+# --------------------
+_TAB_BTN_QSS = """
+QPushButton {
+    background-color: #eee;
+    color: #555;
+    border: 1px solid #ccc;
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    padding: 4px 14px;
+}
+QPushButton:hover {
+    background-color: #ddd;
+}
+QPushButton:checked {
+    background-color: #4CAF50;
+    color: white;
+    font-weight: bold;
+    border-color: #4CAF50;
+}
+"""
+
+# --------------------
+# 全局：记录当前正在拖拽的快速切换标签
+# --------------------
+_dragging_tab_btn = None
+
+
+class ConfigTabButton(QPushButton):
+    """可拖拽排序的快速切换标签按钮：单击切换配置，按住并移动可调整顺序"""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self._drag_start_pos = None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_start_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        global _dragging_tab_btn
+        if (event.buttons() & Qt.LeftButton) and self._drag_start_pos is not None:
+            if (event.position().toPoint() - self._drag_start_pos).manhattanLength() >= QApplication.startDragDistance():
+                _dragging_tab_btn = self
+                drag = QDrag(self)
+                mime = QMimeData()
+                mime.setText("waterrpa_config_tab")
+                drag.setMimeData(mime)
+
+                pix = self.grab()
+                drag.setPixmap(pix)
+                drag.setHotSpot(QPoint(pix.width() // 2, pix.height() // 2))
+
+                drag.exec(Qt.MoveAction)
+                _dragging_tab_btn = None
+                self._drag_start_pos = None
+                return
+        super().mouseMoveEvent(event)
+
+
+class ConfigTabsContainer(QWidget):
+    """承载快速切换标签按钮的容器，支持拖拽调整标签顺序"""
+
+    def __init__(self, window):
+        super().__init__()
+        self._window = window
+        self.setAcceptDrops(True)
+        self.tabs_layout = QHBoxLayout(self)
+        self.tabs_layout.setContentsMargins(0, 0, 0, 0)
+        self.tabs_layout.setSpacing(2)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasText() and event.mimeData().text() == "waterrpa_config_tab":
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasText() and event.mimeData().text() == "waterrpa_config_tab":
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        global _dragging_tab_btn
+        buttons = self._window.config_tab_buttons
+        if _dragging_tab_btn is None or _dragging_tab_btn not in buttons:
+            event.ignore()
+            return
+
+        drop_x = event.position().x()
+        target_idx = len(buttons)
+        for i, btn in enumerate(buttons):
+            if drop_x < btn.x() + btn.width() / 2:
+                target_idx = i
+                break
+
+        src_idx = buttons.index(_dragging_tab_btn)
+        if target_idx == src_idx or target_idx == src_idx + 1:
+            event.ignore()
+            return
+
+        buttons.pop(src_idx)
+        insert_at = target_idx if target_idx < src_idx else target_idx - 1
+        buttons.insert(insert_at, _dragging_tab_btn)
+
+        while self.tabs_layout.count():
+            self.tabs_layout.takeAt(0)
+        for btn in buttons:
+            self.tabs_layout.addWidget(btn)
+
+        self._window._save_config_order()
+        event.acceptProposedAction()
+
+
 class RPAWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -643,7 +762,8 @@ class RPAWindow(QMainWindow):
         self.rows = []
         self.current_json_path = None
         self.prefs = load_prefs()
-        self._combo_updating = False  # 防止 scan 时误触 on_config_selected
+        self._tabs_updating = False  # 防止 scan/sync 时误触 _on_config_tab_toggled
+        self.config_tab_buttons = []  # 按顺序保存，供 Tab 键循环切换使用
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -713,11 +833,11 @@ class RPAWindow(QMainWindow):
 
         config_bar.addWidget(QLabel("快速切换:"))
 
-        self.config_combo = QComboBox()
-        self.config_combo.setMinimumWidth(220)
-        self.config_combo.setToolTip("选择配置目录中的 JSON 文件一键切换")
-        self.config_combo.currentIndexChanged.connect(self.on_config_selected)
-        config_bar.addWidget(self.config_combo)
+        self.config_tabs_container = ConfigTabsContainer(self)
+        self.config_tabs_layout = self.config_tabs_container.tabs_layout
+        self.config_tab_group = QButtonGroup(self)
+        self.config_tab_group.setExclusive(True)
+        config_bar.addWidget(self.config_tabs_container)
 
         refresh_btn = QPushButton("🔄")
         refresh_btn.setFixedWidth(32)
@@ -768,14 +888,24 @@ class RPAWindow(QMainWindow):
         last = self.prefs.get("last_config")
         if last and os.path.exists(last):
             self._load_file(last, silent=True)
-            self._sync_combo()
+            self._sync_config_tabs()
         else:
             self.add_row()  # 空白时默认一行
 
         # 注册全局热键 Ctrl+Shift+G
-        ctypes.windll.user32.RegisterHotKey(
+        hotkey_ok = ctypes.windll.user32.RegisterHotKey(
             int(self.winId()), _HOTKEY_ID, _MOD_CONTROL | _MOD_SHIFT, _VK_G
         )
+        if not hotkey_ok:
+            err_code = ctypes.windll.kernel32.GetLastError()
+            self.log(
+                f"⚠ 全局热键 Ctrl+Shift+G 注册失败（错误码 {err_code}），"
+                "可能已被其他程序占用（包括本程序的残留旧进程），该组合键暂时不可用，"
+                "可直接点击「▶ 开始运行」按钮，或重启本程序后再试。"
+            )
+
+        # 全局安装事件过滤器：在非编辑状态下按 Tab / Shift+Tab 可在快速切换标签间循环跳转
+        QApplication.instance().installEventFilter(self)
 
     # ──────────────────────────────────────────────────────────
     # 配置目录管理
@@ -801,40 +931,70 @@ class RPAWindow(QMainWindow):
         self.dir_label.setToolTip(d)
 
     def scan_configs(self):
-        """扫描 configs_dir，重新填充下拉框（不触发切换逻辑）"""
-        self._combo_updating = True
-        self.config_combo.clear()
-        self.config_combo.addItem("— 选择配置 —", userData=None)  # 占位项
+        """扫描 configs_dir，重新生成快速切换标签按钮（不触发切换逻辑）"""
+        self._tabs_updating = True
+
+        for btn in self.config_tab_buttons:
+            self.config_tab_group.removeButton(btn)
+            self.config_tabs_layout.removeWidget(btn)
+            btn.deleteLater()
+        self.config_tab_buttons = []
 
         d = self.prefs["configs_dir"]
         if os.path.isdir(d):
             files = sorted(
                 f for f in os.listdir(d) if f.lower().endswith(".json")
             )
-            for f in files:
-                self.config_combo.addItem(f, userData=os.path.join(d, f))
+            # 按上次保存的顺序排列，新增文件追加到末尾，已删除的文件自动跳过
+            order = self.prefs.get("config_order", [])
+            ordered_files = [f for f in order if f in files]
+            ordered_files += [f for f in files if f not in ordered_files]
 
-        self._combo_updating = False
-        self._sync_combo()
+            for f in ordered_files:
+                filepath = os.path.join(d, f)
+                name = f[:-5] if f.lower().endswith(".json") else f
+                btn = ConfigTabButton(name)
+                btn.setCheckable(True)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setProperty("config_path", filepath)
+                btn.setToolTip(f"{filepath}\n（按住并拖动可调整顺序）")
+                btn.setStyleSheet(_TAB_BTN_QSS)
+                btn.toggled.connect(lambda checked, b=btn: self._on_config_tab_toggled(b, checked))
+                self.config_tab_group.addButton(btn)
+                self.config_tabs_layout.addWidget(btn)
+                self.config_tab_buttons.append(btn)
 
-    def _sync_combo(self):
-        """将下拉框选中项同步到 current_json_path"""
-        self._combo_updating = True
-        if self.current_json_path:
-            for i in range(1, self.config_combo.count()):
-                if self.config_combo.itemData(i) == self.current_json_path:
-                    self.config_combo.setCurrentIndex(i)
-                    self._combo_updating = False
-                    return
-        self.config_combo.setCurrentIndex(0)
-        self._combo_updating = False
+        self._tabs_updating = False
+        self._sync_config_tabs()
 
-    def on_config_selected(self, index):
-        if self._combo_updating:
+    def _save_config_order(self):
+        """保存当前标签顺序，下次启动/刷新时按此顺序显示"""
+        self.prefs["config_order"] = [
+            os.path.basename(btn.property("config_path")) for btn in self.config_tab_buttons
+        ]
+        save_prefs(self.prefs)
+
+    def _sync_config_tabs(self):
+        """将标签按钮的选中态同步到 current_json_path"""
+        self._tabs_updating = True
+        for btn in self.config_tab_buttons:
+            btn.setChecked(btn.property("config_path") == self.current_json_path)
+        self._tabs_updating = False
+
+    def _cycle_config_tab(self, direction: int):
+        """按 Tab(direction=1) / Shift+Tab(direction=-1) 循环切换到相邻的快速切换标签"""
+        if not self.config_tab_buttons:
             return
-        if index <= 0:
+        checked_btn = self.config_tab_group.checkedButton()
+        idx = self.config_tab_buttons.index(checked_btn) if checked_btn in self.config_tab_buttons else -1
+        next_idx = (idx + direction) % len(self.config_tab_buttons)
+        self.config_tab_buttons[next_idx].setChecked(True)
+        self.config_tab_buttons[next_idx].setFocus()
+
+    def _on_config_tab_toggled(self, btn, checked):
+        if self._tabs_updating or not checked:
             return
-        filepath = self.config_combo.itemData(index)
+        filepath = btn.property("config_path")
         if not filepath or filepath == self.current_json_path:
             return
 
@@ -847,12 +1007,24 @@ class RPAWindow(QMainWindow):
                 QMessageBox.StandardButton.Cancel,
             )
             if reply == QMessageBox.StandardButton.Cancel:
-                self._sync_combo()  # 恢复选中项
+                self._sync_config_tabs()  # 恢复选中态
                 return
             if reply == QMessageBox.StandardButton.Save:
                 self._do_save()
 
         self._load_file(filepath, silent=True)
+        self._sync_config_tabs()
+
+    def eventFilter(self, obj, event):
+        """全局按键过滤：非编辑状态下用 Tab / Shift+Tab 在快速切换标签间循环跳转"""
+        if event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Tab, Qt.Key_Backtab):
+            if self.isActiveWindow() and not isinstance(
+                QApplication.focusWidget(), (QLineEdit, QTextEdit)
+            ):
+                if self.config_tab_buttons:
+                    self._cycle_config_tab(1 if event.key() == Qt.Key_Tab else -1)
+                    return True
+        return super().eventFilter(obj, event)
 
     # ──────────────────────────────────────────────────────────
     # 脏数据检测
@@ -1019,7 +1191,7 @@ class RPAWindow(QMainWindow):
                 if os.path.dirname(filename) == self.prefs["configs_dir"]:
                     self.scan_configs()
                 else:
-                    self._sync_combo()
+                    self._sync_config_tabs()
                 QMessageBox.information(self, "成功", "配置已保存！")
             except Exception as e:
                 QMessageBox.critical(self, "错误", f"保存失败: {e}")
@@ -1045,7 +1217,7 @@ class RPAWindow(QMainWindow):
         )
         if filename:
             self._load_file(filename)
-            self._sync_combo()
+            self._sync_config_tabs()
 
     def new_config(self):
         """新建空配置：询问保存 → 输入文件名 → 创建并切换"""
