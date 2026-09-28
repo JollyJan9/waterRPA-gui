@@ -5,9 +5,10 @@ import json
 import ctypes
 import ctypes.wintypes
 import pyautogui
+import pyscreeze
 import pyperclip
 import traceback
-from PIL import Image
+from PIL import Image, ImageGrab
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QComboBox, QLineEdit, QScrollArea,
                                QFileDialog, QTextEdit, QMessageBox, QFrame, QInputDialog,
@@ -65,6 +66,30 @@ def load_image(path):
     return Image.open(path)
 
 # --------------------
+# 多屏找图支持：把所有显示器拼成一张大图再找，坐标换算回真实屏幕坐标
+# --------------------
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+
+def _get_virtual_screen_origin():
+    """虚拟屏幕（所有显示器拼接后的整体区域）左上角相对主屏原点的偏移"""
+    x = ctypes.windll.user32.GetSystemMetrics(_SM_XVIRTUALSCREEN)
+    y = ctypes.windll.user32.GetSystemMetrics(_SM_YVIRTUALSCREEN)
+    return x, y
+
+def locate_center_all_screens(pil_img, confidence=0.8):
+    """在所有显示器范围内查找图片，返回真实屏幕坐标的 Point；
+    找不到时抛出 pyautogui.ImageNotFoundException，与原来的调用方式保持一致"""
+    screenshot = ImageGrab.grab(all_screens=True)
+    offset_x, offset_y = _get_virtual_screen_origin()
+    try:
+        box = pyscreeze.locate(pil_img, screenshot, confidence=confidence)
+    except pyscreeze.ImageNotFoundException:
+        raise pyautogui.ImageNotFoundException("未在任意显示器上找到匹配图片")
+    left, top, width, height = box
+    return pyautogui.Point(offset_x + left + width // 2, offset_y + top + height // 2)
+
+# --------------------
 # RPA 核心引擎
 # --------------------
 
@@ -79,7 +104,7 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
                 print(f"等待图片 {img} 超时 ({timeout}秒)")
                 return False
             try:
-                location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.8)
+                location = locate_center_all_screens(pil_img, confidence=0.8)
                 if location is not None:
                     pyautogui.click(location.x, location.y, clicks=clickTimes, interval=0.2, duration=0.2, button=lOrR)
                     return True
@@ -93,7 +118,7 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
                 print(f"等待图片 {img} 超时 ({timeout}秒)")
                 return False
             try:
-                location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.8)
+                location = locate_center_all_screens(pil_img, confidence=0.8)
                 if location is not None:
                     pyautogui.click(location.x, location.y, clicks=clickTimes, interval=0.2, duration=0.2, button=lOrR)
             except pyautogui.ImageNotFoundException:
@@ -106,7 +131,7 @@ def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
                 print(f"操作超时 ({timeout}秒)")
                 return False
             try:
-                location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.8)
+                location = locate_center_all_screens(pil_img, confidence=0.8)
                 if location is not None:
                     pyautogui.click(location.x, location.y, clicks=clickTimes, interval=0.2, duration=0.2, button=lOrR)
                     print("重复")
@@ -125,7 +150,7 @@ def mouseMove(img, reTry, timeout=60):
             print(f"等待图片 {img} 超时 ({timeout}秒)")
             return False
         try:
-            location = pyautogui.locateCenterOnScreen(pil_img, confidence=0.8)
+            location = locate_center_all_screens(pil_img, confidence=0.8)
             if location is not None:
                 pyautogui.moveTo(location.x, location.y, duration=0.2)
                 return True
