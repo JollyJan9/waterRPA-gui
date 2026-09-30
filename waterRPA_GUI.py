@@ -1348,8 +1348,8 @@ class RPAWindow(QMainWindow):
         self.stop_btn.setEnabled(False)
         self.add_btn.setEnabled(True)
         self.log("任务已结束")
-        self.showNormal()
-        self.activateWindow()
+        # 任务结束后不再强制弹出/激活窗口，避免连续操作时窗口反复抢占焦点。
+        # 若任务是通过 Ctrl+Shift+G 触发的，窗口在开始时已经显示过一次，这里保持原状（该最小化的继续最小化）即可。
 
     def log(self, msg):
         self.log_area.append(msg)
