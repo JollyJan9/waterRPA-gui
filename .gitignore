@@ -1,5 +1,15 @@
 prefs.json
-images/
 configs/
+images/
 __pycache__/
 *.pyc
+.venv/
+venv/
+build/
+dist/
+release/
+*.spec
+gui_err*.txt
+test_waterrpa.py
+.DS_Store
+Thumbs.db

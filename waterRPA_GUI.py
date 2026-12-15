@@ -2,34 +2,48 @@ import sys
 import os
 import time
 import json
+import shutil
 import ctypes
 import ctypes.wintypes
+
+# PyAutoGUI 导入时会设置旧式系统 DPI 感知，必须在它之前启用逐屏感知。
+if hasattr(ctypes.windll.user32, "SetProcessDpiAwarenessContext"):
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+
 import pyautogui
-import pyscreeze
 import pyperclip
 import traceback
-from PIL import Image, ImageGrab
+from screen_match import ScreenFinder, load_template, monitors
+from hotkeys import CURRENT, WM_HOTKEY, GlobalKeys, ShortcutDialog, build_bindings, title
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QComboBox, QLineEdit, QScrollArea,
                                QFileDialog, QTextEdit, QMessageBox, QFrame, QInputDialog,
                                QCheckBox, QButtonGroup)
-from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QPoint, QEvent
-from PySide6.QtGui import QPixmap, QDrag, QCursor
-
-# --------------------
-# Windows 全局热键常量
-# --------------------
-_MOD_CONTROL = 0x0002
-_MOD_SHIFT   = 0x0004
-_VK_G        = 0x47
-_HOTKEY_ID   = 1
-_WM_HOTKEY   = 0x0312
+from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QPoint, QEvent, QTimer
+from PySide6.QtGui import QPixmap, QDrag
 
 # --------------------
 # 偏好设置持久化
 # --------------------
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+def _app_dir() -> str:
+    """程序目录：源码运行时是脚本所在目录，打包成 exe 后是 exe 所在目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+def _resource_dir() -> str:
+    """只读资源目录（图标等）。exe 单文件模式下指向解压后的临时目录。"""
+    return getattr(sys, "_MEIPASS", _app_dir())
+
+_SCRIPT_DIR = _app_dir()
 PREFS_PATH  = os.path.join(_SCRIPT_DIR, "prefs.json")
+
+def _abs_if_relative(path: str, base: str) -> str:
+    if not path:
+        return path
+    if os.path.isabs(path):
+        return os.path.normpath(path)
+    return os.path.normpath(os.path.join(base, path))
 
 def load_prefs() -> dict:
     defaults = {
@@ -43,14 +57,56 @@ def load_prefs() -> dict:
                 defaults.update(json.load(f))
         except Exception:
             pass
+    cfg_dir = defaults.get("configs_dir") or os.path.join(_SCRIPT_DIR, "configs")
+    cfg_dir = _abs_if_relative(cfg_dir, _SCRIPT_DIR)
+    if not os.path.isdir(cfg_dir):
+        cfg_dir = os.path.join(_SCRIPT_DIR, "configs")
+    defaults["configs_dir"] = cfg_dir
+
+    last = defaults.get("last_config")
+    if last:
+        last = _abs_if_relative(last, cfg_dir)
+        if not os.path.exists(last):
+            guess = os.path.join(cfg_dir, os.path.basename(last))
+            last = guess if os.path.exists(guess) else None
+        defaults["last_config"] = last
     return defaults
 
 def save_prefs(prefs: dict):
+    """写入时尽量用相对路径，方便整个文件夹拷到别人电脑。"""
+    out = dict(prefs)
+    default_cfg = os.path.abspath(os.path.join(_SCRIPT_DIR, "configs"))
+    cfg = os.path.abspath(out.get("configs_dir") or default_cfg)
+    if os.path.normcase(cfg) == os.path.normcase(default_cfg):
+        out["configs_dir"] = "configs"
+    last = out.get("last_config")
+    if last:
+        out["last_config"] = os.path.basename(last)
     try:
-        with open(PREFS_PATH, "w", encoding="utf-8") as f:
-            json.dump(prefs, f, indent=4, ensure_ascii=False)
-    except Exception:
-        pass
+        with open(PREFS_PATH + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=4, ensure_ascii=False)
+        os.replace(PREFS_PATH + ".tmp", PREFS_PATH)
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+def read_config(filepath):
+    """读取旧版步骤列表或带运行设置的配置。"""
+    with open(filepath, "r", encoding="utf-8") as f:
+        config = json.load(f)
+    if isinstance(config, list):
+        tasks, skip_enabled, skip_timeout = config, False, "5"
+    elif isinstance(config, dict) and "tasks" in config:
+        tasks = config["tasks"]
+        skip_enabled = config.get("skip_enabled", False)
+        skip_timeout = str(config.get("skip_timeout_global", "5"))
+    else:
+        raise ValueError("文件格式不正确")
+    if not isinstance(tasks, list) or any(not isinstance(task, dict) for task in tasks):
+        raise ValueError("步骤格式不正确")
+    return tasks, skip_enabled, skip_timeout
+
 
 # --------------------
 # 全局：记录当前正在拖拽的行
@@ -58,106 +114,12 @@ def save_prefs(prefs: dict):
 _dragging_row = None
 
 # --------------------
-# 图片加载（PIL 支持中文路径）
-# --------------------
-
-def load_image(path):
-    """用 PIL 加载图片，解决路径含中文/特殊字符时 OpenCV 无法读取的问题"""
-    return Image.open(path)
-
-# --------------------
-# 多屏找图支持：把所有显示器拼成一张大图再找，坐标换算回真实屏幕坐标
-# --------------------
-_SM_XVIRTUALSCREEN = 76
-_SM_YVIRTUALSCREEN = 77
-
-def _get_virtual_screen_origin():
-    """虚拟屏幕（所有显示器拼接后的整体区域）左上角相对主屏原点的偏移"""
-    x = ctypes.windll.user32.GetSystemMetrics(_SM_XVIRTUALSCREEN)
-    y = ctypes.windll.user32.GetSystemMetrics(_SM_YVIRTUALSCREEN)
-    return x, y
-
-def locate_center_all_screens(pil_img, confidence=0.8):
-    """在所有显示器范围内查找图片，返回真实屏幕坐标的 Point；
-    找不到时抛出 pyautogui.ImageNotFoundException，与原来的调用方式保持一致"""
-    screenshot = ImageGrab.grab(all_screens=True)
-    offset_x, offset_y = _get_virtual_screen_origin()
-    try:
-        box = pyscreeze.locate(pil_img, screenshot, confidence=confidence)
-    except pyscreeze.ImageNotFoundException:
-        raise pyautogui.ImageNotFoundException("未在任意显示器上找到匹配图片")
-    left, top, width, height = box
-    return pyautogui.Point(offset_x + left + width // 2, offset_y + top + height // 2)
-
-# --------------------
 # RPA 核心引擎
 # --------------------
 
-def mouseClick(clickTimes, lOrR, img, reTry, timeout=60):
-    """返回 True=成功执行，False=超时跳过"""
-    start_time = time.time()
-    pil_img = load_image(img)
-
-    if reTry == 1:
-        while True:
-            if timeout and (time.time() - start_time > timeout):
-                print(f"等待图片 {img} 超时 ({timeout}秒)")
-                return False
-            try:
-                location = locate_center_all_screens(pil_img, confidence=0.8)
-                if location is not None:
-                    pyautogui.click(location.x, location.y, clicks=clickTimes, interval=0.2, duration=0.2, button=lOrR)
-                    return True
-            except pyautogui.ImageNotFoundException:
-                pass
-            print("未找到匹配图片,0.1秒后重试")
-            time.sleep(0.1)
-    elif reTry == -1:
-        while True:
-            if timeout and (time.time() - start_time > timeout):
-                print(f"等待图片 {img} 超时 ({timeout}秒)")
-                return False
-            try:
-                location = locate_center_all_screens(pil_img, confidence=0.8)
-                if location is not None:
-                    pyautogui.click(location.x, location.y, clicks=clickTimes, interval=0.2, duration=0.2, button=lOrR)
-            except pyautogui.ImageNotFoundException:
-                pass
-            time.sleep(0.1)
-    elif reTry > 1:
-        i = 1
-        while i < reTry + 1:
-            if timeout and (time.time() - start_time > timeout):
-                print(f"操作超时 ({timeout}秒)")
-                return False
-            try:
-                location = locate_center_all_screens(pil_img, confidence=0.8)
-                if location is not None:
-                    pyautogui.click(location.x, location.y, clicks=clickTimes, interval=0.2, duration=0.2, button=lOrR)
-                    print("重复")
-                    i += 1
-            except pyautogui.ImageNotFoundException:
-                pass
-            time.sleep(0.1)
-    return True
-
-def mouseMove(img, reTry, timeout=60):
-    """返回 True=成功执行，False=超时跳过"""
-    start_time = time.time()
-    pil_img = load_image(img)
-    while True:
-        if timeout and (time.time() - start_time > timeout):
-            print(f"等待图片 {img} 超时 ({timeout}秒)")
-            return False
-        try:
-            location = locate_center_all_screens(pil_img, confidence=0.8)
-            if location is not None:
-                pyautogui.moveTo(location.x, location.y, duration=0.2)
-                return True
-        except pyautogui.ImageNotFoundException:
-            pass
-        print("未找到匹配图片,0.1秒后重试")
-        time.sleep(0.1)
+def match_description(hit):
+    return (f"{hit.monitor.label}，坐标 ({hit.x}, {hit.y})，"
+            f"匹配度 {hit.score:.1%}，模板比例 {hit.scale:.0%}")
 
 class RPAEngine:
     def __init__(self):
@@ -168,7 +130,31 @@ class RPAEngine:
         self.stop_requested = True
         self.is_running = False
 
-    def run_tasks(self, tasks, loop_forever=False, callback_msg=None,
+    def _image_action(self, finder, kind, path, retry, timeout, log):
+        template = load_template(path)
+        start = time.monotonic()
+        count = 0
+        while not self.stop_requested:
+            if timeout and time.monotonic() - start > timeout:
+                return False
+            hit = finder.find(template)
+            if self.stop_requested:
+                return False
+            if hit is not None:
+                if log:
+                    log(f"{CMD_TYPES_REV[kind]}：{match_description(hit)}")
+                if kind == 8:
+                    pyautogui.moveTo(hit.x, hit.y, duration=0.2)
+                    return True
+                pyautogui.click(hit.x, hit.y, clicks=2 if kind == 2 else 1,
+                                interval=0.2, duration=0.2, button="right" if kind == 3 else "left")
+                count += 1
+                if retry != -1 and count >= retry:
+                    return True
+            time.sleep(0.1)
+        return False
+
+    def run_tasks(self, tasks, finder, loop_forever=False, callback_msg=None,
                   skip_enabled=False, default_skip_timeout=5.0):
         self.is_running = True
         self.stop_requested = False
@@ -194,24 +180,11 @@ class RPAEngine:
 
                     skipped = False  # 标记本步是否被跳过
 
-                    if cmd_type == 1.0:
-                        ok = mouseClick(1, "left", cmd_value, retry, timeout=effective_timeout)
-                        if ok:
-                            if callback_msg: callback_msg(f"单击左键: {cmd_value}")
-                        else:
-                            skipped = True
-                    elif cmd_type == 2.0:
-                        ok = mouseClick(2, "left", cmd_value, retry, timeout=effective_timeout)
-                        if ok:
-                            if callback_msg: callback_msg(f"双击左键: {cmd_value}")
-                        else:
-                            skipped = True
-                    elif cmd_type == 3.0:
-                        ok = mouseClick(1, "right", cmd_value, retry, timeout=effective_timeout)
-                        if ok:
-                            if callback_msg: callback_msg(f"右键单击: {cmd_value}")
-                        else:
-                            skipped = True
+                    if cmd_type in IMAGE_TYPES:
+                        skipped = not self._image_action(
+                            finder, cmd_type, cmd_value, retry, effective_timeout, callback_msg)
+                        if self.stop_requested:
+                            return
                     elif cmd_type == 4.0:
                         pyperclip.copy(str(cmd_value))
                         pyautogui.hotkey('ctrl', 'v')
@@ -230,12 +203,6 @@ class RPAEngine:
                         keys = [k.strip() for k in keys]
                         pyautogui.hotkey(*keys)
                         if callback_msg: callback_msg(f"按键组合: {cmd_value}")
-                    elif cmd_type == 8.0:
-                        ok = mouseMove(cmd_value, retry, timeout=effective_timeout)
-                        if ok:
-                            if callback_msg: callback_msg(f"鼠标悬停: {cmd_value}")
-                        else:
-                            skipped = True
                     elif cmd_type == 9.0:
                         path = str(cmd_value)
                         if os.path.isdir(path):
@@ -289,6 +256,97 @@ CMD_TYPES = {
 }
 CMD_TYPES_REV = {v: k for k, v in CMD_TYPES.items()}
 IMAGE_TYPES = {1.0, 2.0, 3.0, 8.0}
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
+
+
+def resolve_image_path(value: str, config_path: str | None) -> str:
+    """把配置里的相对路径/旧绝对路径解析成当前机器上真实存在的文件。"""
+    if not value:
+        return value
+    if os.path.isabs(value) and os.path.exists(value):
+        return value
+    config_dir = os.path.dirname(config_path) if config_path else os.path.join(_SCRIPT_DIR, "configs")
+    rel = value.replace("/", os.sep)
+    candidate = os.path.normpath(os.path.join(config_dir, rel))
+    if os.path.exists(candidate):
+        return candidate
+    fallback = os.path.join(config_dir, "images", os.path.basename(value))
+    if os.path.exists(fallback):
+        return fallback
+    return value
+
+
+def relativize_image_path(value: str, config_path: str | None) -> str:
+    """能放到配置文件旁边时，改成相对路径再保存。"""
+    if not value or not config_path:
+        return value
+    config_dir = os.path.abspath(os.path.dirname(config_path))
+    abs_val = value if os.path.isabs(value) else os.path.normpath(os.path.join(config_dir, value.replace("/", os.sep)))
+    if not os.path.exists(abs_val):
+        return value.replace("\\", "/") if not os.path.isabs(value) else value
+    try:
+        rel = os.path.relpath(abs_val, config_dir)
+    except ValueError:
+        return abs_val
+    if rel.startswith(".."):
+        return abs_val
+    return rel.replace("\\", "/")
+
+
+def resolve_tasks(tasks: list, config_path: str | None) -> list:
+    resolved = []
+    for task in tasks:
+        item = dict(task)
+        if item.get("type") in IMAGE_TYPES:
+            item["value"] = resolve_image_path(str(item.get("value", "")), config_path)
+        resolved.append(item)
+    return resolved
+
+
+def relativize_tasks(tasks: list, config_path: str | None) -> list:
+    out = []
+    for task in tasks:
+        item = dict(task)
+        if item.get("type") in IMAGE_TYPES:
+            item["value"] = relativize_image_path(str(item.get("value", "")), config_path)
+        out.append(item)
+    return out
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def import_config_into_library(src_path: str, dest_dir: str) -> str:
+    """把外部 JSON 及其截图复制进配置目录，之后就会出现在快速切换栏。"""
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_json = os.path.join(dest_dir, os.path.basename(src_path))
+    if _same_path(src_path, dest_json):
+        return dest_json
+
+    tasks, skip_enabled, skip_timeout = read_config(src_path)
+    resolved = resolve_tasks(tasks, src_path)
+    images_dir = os.path.join(dest_dir, "images")
+    os.makedirs(images_dir, exist_ok=True)
+    for task in resolved:
+        if task.get("type") not in IMAGE_TYPES:
+            continue
+        src_img = str(task.get("value") or "")
+        if not src_img or not os.path.exists(src_img):
+            continue
+        dest_img = os.path.join(images_dir, os.path.basename(src_img))
+        if not _same_path(src_img, dest_img):
+            shutil.copy2(src_img, dest_img)
+        task["value"] = dest_img
+
+    data = {
+        "skip_enabled": skip_enabled,
+        "skip_timeout_global": skip_timeout,
+        "tasks": relativize_tasks(resolved, dest_json),
+    }
+    with open(dest_json, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
+    return dest_json
 
 
 class ThumbnailLabel(QLabel):
@@ -616,7 +674,7 @@ class TaskRow(QFrame):
             if cmd_type in [5.0, 6.0] and not value:
                 value = "0"
             retry = 1
-            if self.retry_input.isVisible():
+            if cmd_type in IMAGE_TYPES:
                 retry_text = self.retry_input.text()
                 if retry_text:
                     retry = int(retry_text)
@@ -632,23 +690,22 @@ class TaskRow(QFrame):
 
 class WorkerThread(QThread):
     log_signal = Signal(str)
-    finished_signal = Signal()
 
-    def __init__(self, engine, tasks, loop_forever, skip_enabled=False, default_skip_timeout=5.0):
+    def __init__(self, engine, tasks, finder, loop_forever, skip_enabled=False, default_skip_timeout=5.0):
         super().__init__()
         self.engine = engine
         self.tasks = tasks
+        self.finder = finder
         self.loop_forever = loop_forever
         self.skip_enabled = skip_enabled
         self.default_skip_timeout = default_skip_timeout
 
     def run(self):
         self.engine.run_tasks(
-            self.tasks, self.loop_forever, self.log_callback,
+            self.tasks, self.finder, self.loop_forever, self.log_callback,
             skip_enabled=self.skip_enabled,
             default_skip_timeout=self.default_skip_timeout,
         )
-        self.finished_signal.emit()
 
     def log_callback(self, msg):
         self.log_signal.emit(msg)
@@ -839,7 +896,7 @@ class RPAWindow(QMainWindow):
         self.loop_check.addItems(["执行一次", "循环执行"])
         top_bar.addWidget(self.loop_check)
 
-        self.start_btn = QPushButton("▶ 开始运行  Ctrl+Shift+G")
+        self.start_btn = QPushButton("▶ 开始运行")
         self.start_btn.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
         self.start_btn.clicked.connect(self.start_task)
         top_bar.addWidget(self.start_btn)
@@ -866,7 +923,7 @@ class RPAWindow(QMainWindow):
 
         refresh_btn = QPushButton("🔄")
         refresh_btn.setFixedWidth(32)
-        refresh_btn.setToolTip("重新扫描配置目录")
+        refresh_btn.setToolTip("刷新配置、显示器列表和快捷键状态")
         refresh_btn.clicked.connect(self.scan_configs)
         config_bar.addWidget(refresh_btn)
 
@@ -881,6 +938,32 @@ class RPAWindow(QMainWindow):
 
         config_bar.addStretch()
         main_layout.addLayout(config_bar)
+
+        tools = QHBoxLayout()
+        tools.addWidget(QLabel("找图范围："))
+        self.scope = QComboBox()
+        self.scope.setToolTip("仅影响图片点击和悬停。选择特定屏幕后不会跨屏查找。")
+        self.scope.currentIndexChanged.connect(self._save_scope)
+        tools.addWidget(self.scope)
+        self.adaptive = QCheckBox("适应缩放")
+        self.adaptive.setChecked(bool(self.prefs.get("adaptive", False)))
+        self.adaptive.setToolTip("原图未命中时尝试常见缩放比例；会增大耗时和误匹配风险。建议先测试找图。")
+        self.adaptive.toggled.connect(self._save_scope)
+        tools.addWidget(self.adaptive)
+        self.test_btn = QPushButton("测试找图")
+        self.test_btn.setToolTip("选择一个图片步骤，只报告位置，不执行点击或键盘操作")
+        self.test_btn.clicked.connect(self._test_image)
+        tools.addWidget(self.test_btn)
+        self.test_timer = QTimer(self)
+        self.test_timer.setSingleShot(True)
+        self.test_timer.timeout.connect(self._report_test)
+        tools.addStretch()
+        self.key_status = QLabel()
+        tools.addWidget(self.key_status)
+        self.key_btn = QPushButton("快捷键设置…")
+        self.key_btn.clicked.connect(self._edit_keys)
+        tools.addWidget(self.key_btn)
+        main_layout.addLayout(tools)
 
         # ── 任务列表（可滚动，支持拖拽排序）──────────────────────
         scroll = QScrollArea()
@@ -906,6 +989,12 @@ class RPAWindow(QMainWindow):
         os.makedirs(self.prefs["configs_dir"], exist_ok=True)
         self._update_dir_label()
 
+        self._pending_hotkey = None
+        self._hotkey_release_timer = QTimer(self)
+        self._hotkey_release_timer.setInterval(20)
+        self._hotkey_release_timer.timeout.connect(self._run_pending_hotkey)
+        self.keys = GlobalKeys(int(self.winId()))
+
         # 扫描目录（不触发切换）
         self.scan_configs()
 
@@ -917,20 +1006,106 @@ class RPAWindow(QMainWindow):
         else:
             self.add_row()  # 空白时默认一行
 
-        # 注册全局热键 Ctrl+Shift+G
-        hotkey_ok = ctypes.windll.user32.RegisterHotKey(
-            int(self.winId()), _HOTKEY_ID, _MOD_CONTROL | _MOD_SHIFT, _VK_G
-        )
-        if not hotkey_ok:
-            err_code = ctypes.windll.kernel32.GetLastError()
-            self.log(
-                f"⚠ 全局热键 Ctrl+Shift+G 注册失败（错误码 {err_code}），"
-                "可能已被其他程序占用（包括本程序的残留旧进程），该组合键暂时不可用，"
-                "可直接点击「▶ 开始运行」按钮，或重启本程序后再试。"
-            )
-
         # 全局安装事件过滤器：在非编辑状态下按 Tab / Shift+Tab 可在快速切换标签间循环跳转
         QApplication.instance().installEventFilter(self)
+
+    def _refresh_scope(self):
+        chosen = self.prefs.get("screen_scope", "all")
+        self.scope.blockSignals(True)
+        self.scope.clear()
+        self.scope.addItem("全部屏幕 · 最佳匹配", "all")
+        self.scope.addItem("仅主屏", "primary")
+        self.scope.addItem("启动时鼠标所在屏", "cursor")
+        try:
+            for screen in monitors():
+                self.scope.addItem(screen.label, screen.name)
+        except OSError as exc:
+            self.log(str(exc))
+        if self.scope.findData(chosen) < 0:
+            self.scope.addItem("指定屏幕已断开 · 请重选", chosen)
+        self.scope.setCurrentIndex(self.scope.findData(chosen))
+        self.scope.blockSignals(False)
+
+    def _save_scope(self):
+        self.prefs.update(screen_scope=self.scope.currentData(), adaptive=self.adaptive.isChecked())
+        error = save_prefs(self.prefs)
+        if error:
+            self.log(f"⚠ 无法保存找图设置：{error}")
+
+    def _finder(self):
+        return ScreenFinder(self.scope.currentData(), self.adaptive.isChecked())
+
+    def _test_image(self):
+        choices = {}
+        for index, row in enumerate(self.rows, 1):
+            task = row.get_data()
+            if task["type"] in IMAGE_TYPES and task["value"]:
+                path = resolve_image_path(task["value"], self.current_json_path)
+                choices[f"第 {index} 步 · {os.path.basename(path)}"] = path
+        if not choices:
+            QMessageBox.information(self, "测试找图", "当前配置还没有带截图的步骤。")
+            return
+        label, ok = QInputDialog.getItem(
+            self, "测试找图（不点击）", "选好后窗口将最小化，2 秒后查找，请让目标按钮可见。",
+            list(choices), 0, False)
+        if ok:
+            self._test_path = choices[label]
+            self.start_btn.setEnabled(False)
+            self.test_btn.setEnabled(False)
+            self.showMinimized()
+            self.test_timer.start(2000)
+
+    def _report_test(self):
+        try:
+            hit = self._finder().find(load_template(self._test_path))
+            result = match_description(hit) if hit else "未找到。请检查选屏、截图和缩放比例。"
+        except Exception as exc:
+            result = f"测试失败：{exc}"
+        self.log(f"测试找图（未点击）：{result}")
+        self.start_btn.setEnabled(True)
+        self.test_btn.setEnabled(True)
+        self.showNormal()
+
+    def _refresh_keys(self):
+        self._hotkey_release_timer.stop()
+        self._pending_hotkey = None
+        names = [os.path.basename(btn.property("config_path")) for btn in self.config_tab_buttons]
+        self.bindings = build_bindings(names, self.prefs.get("shortcuts", {}))
+        errors = self.keys.apply(self.bindings)
+        current = self.bindings[CURRENT]
+        hint = f"运行当前：{current}" if current else "运行当前：未绑定"
+        self.start_btn.setToolTip(hint if CURRENT not in errors else errors[CURRENT])
+        self.key_status.setText(f"⚠ {len(errors)} 个快捷键不可用" if errors else hint)
+        self.key_status.setStyleSheet("color: #c13c32;" if errors else "")
+        for name, reason in errors.items():
+            self.log(f"⚠ {title(name)} · {self.bindings[name]}：{reason}")
+        for btn, name in zip(self.config_tab_buttons, names):
+            status = errors.get(name) or self.bindings[name] or "未绑定"
+            btn.setToolTip(f"{btn.property('config_path')}\n快捷键：{status} · 按住拖动可排序")
+
+    def _apply_keys(self, values):
+        errors = self.keys.apply(values)
+        if errors:
+            self.keys.clear()
+            return errors, ""
+        updated = {**self.prefs.get("shortcuts", {}), **values}
+        error = save_prefs({**self.prefs, "shortcuts": updated})
+        if error:
+            self.keys.clear()
+            return {}, f"无法保存：{error}"
+        self.prefs["shortcuts"] = updated
+        return {}, ""
+
+    def _edit_keys(self):
+        self._hotkey_release_timer.stop()
+        self._pending_hotkey = None
+        self.keys.clear()
+        try:
+            dialog = ShortcutDialog(self, self.bindings, self.keys.errors, self._apply_keys)
+            dialog.exec()
+            dialog.deleteLater()
+        finally:
+            self._refresh_keys()
 
     # ──────────────────────────────────────────────────────────
     # 配置目录管理
@@ -991,6 +1166,8 @@ class RPAWindow(QMainWindow):
 
         self._tabs_updating = False
         self._sync_config_tabs()
+        self._refresh_scope()
+        self._refresh_keys()
 
     def _save_config_order(self):
         """保存当前标签顺序，下次启动/刷新时按此顺序显示"""
@@ -1043,7 +1220,7 @@ class RPAWindow(QMainWindow):
     def eventFilter(self, obj, event):
         """全局按键过滤：非编辑状态下用 Tab / Shift+Tab 在快速切换标签间循环跳转"""
         if event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Tab, Qt.Key_Backtab):
-            if self.isActiveWindow() and not isinstance(
+            if QApplication.activeWindow() is self and not isinstance(
                 QApplication.focusWidget(), (QLineEdit, QTextEdit)
             ):
                 if self.config_tab_buttons:
@@ -1059,18 +1236,8 @@ class RPAWindow(QMainWindow):
         if self.current_json_path is None:
             return bool(self.rows)
         try:
-            with open(self.current_json_path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            if isinstance(raw, list):
-                disk_tasks = raw
-                disk_skip_enabled = False
-                disk_skip_timeout = "5"
-            elif isinstance(raw, dict) and "tasks" in raw:
-                disk_tasks = raw["tasks"]
-                disk_skip_enabled = raw.get("skip_enabled", False)
-                disk_skip_timeout = str(raw.get("skip_timeout_global", "5"))
-            else:
-                return False
+            disk_tasks, disk_skip_enabled, disk_skip_timeout = read_config(self.current_json_path)
+            disk_tasks = relativize_tasks(disk_tasks, self.current_json_path)
             cur = self._build_config_dict()
             # 比较时用默认值补全磁盘上缺失的字段，避免新增字段导致误判脏数据
             TASK_DEFAULTS = {"stop_on_fail": False, "skip_timeout": None, "retry": 1}
@@ -1132,20 +1299,8 @@ class RPAWindow(QMainWindow):
           新格式: {"skip_enabled": bool, "skip_timeout_global": str, "tasks": [...]}
         """
         try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-
-            if isinstance(raw, list):
-                # 旧格式：纯列表，跳过设置用默认值
-                tasks = raw
-                skip_enabled = False
-                skip_timeout_global = "5"
-            elif isinstance(raw, dict) and "tasks" in raw:
-                tasks = raw["tasks"]
-                skip_enabled = raw.get("skip_enabled", False)
-                skip_timeout_global = str(raw.get("skip_timeout_global", "5"))
-            else:
-                raise ValueError("文件格式不正确")
+            tasks, skip_enabled, skip_timeout_global = read_config(filepath)
+            tasks = resolve_tasks(tasks, filepath)
 
             for row in self.rows:
                 row.deleteLater()
@@ -1171,10 +1326,12 @@ class RPAWindow(QMainWindow):
 
     def _build_config_dict(self) -> dict:
         """构建当前配置的完整字典（包含跳过设置）"""
+        tasks = [row.get_data() for row in self.rows]
+        tasks = relativize_tasks(tasks, self.current_json_path)
         return {
             "skip_enabled": self.skip_btn.isChecked(),
             "skip_timeout_global": self.skip_timeout_global.text() or "5",
-            "tasks": [row.get_data() for row in self.rows],
+            "tasks": tasks,
         }
 
     def _do_save(self):
@@ -1213,7 +1370,7 @@ class RPAWindow(QMainWindow):
                 self.setWindowTitle(
                     f"不高兴就喝水 RPA — {os.path.basename(filename)}"
                 )
-                if os.path.dirname(filename) == self.prefs["configs_dir"]:
+                if _same_path(os.path.dirname(filename), self.prefs["configs_dir"]):
                     self.scan_configs()
                 else:
                     self._sync_config_tabs()
@@ -1241,8 +1398,9 @@ class RPAWindow(QMainWindow):
             "JSON Files (*.json);;Text Files (*.txt)"
         )
         if filename:
-            self._load_file(filename)
-            self._sync_config_tabs()
+            dest = import_config_into_library(filename, self.prefs["configs_dir"])
+            self._load_file(dest)
+            self.scan_configs()
 
     def new_config(self):
         """新建空配置：询问保存 → 输入文件名 → 创建并切换"""
@@ -1306,7 +1464,7 @@ class RPAWindow(QMainWindow):
     # ──────────────────────────────────────────────────────────
 
     def start_task(self):
-        if self.engine.is_running:
+        if not self.start_btn.isEnabled():
             return
         tasks = []
         for row in self.rows:
@@ -1319,25 +1477,43 @@ class RPAWindow(QMainWindow):
             QMessageBox.warning(self, "警告", "请至少添加一条指令！")
             return
 
+        self._start_tasks(tasks, self.skip_btn.isChecked(), self.skip_timeout_global.text())
+
+    def _start_tasks(self, tasks, skip_enabled, skip_timeout, *, config_name=None):
+        config_path = self.current_json_path
+        if config_name:
+            config_path = os.path.join(self.prefs["configs_dir"], config_name)
+        tasks = resolve_tasks(tasks, config_path)
+        try:
+            finder = self._finder() if any(t.get("type") in IMAGE_TYPES for t in tasks) else None
+        except (OSError, ValueError) as exc:
+            self.log(f"⚠ 无法开始：{exc}")
+            return
+        self._hotkey_release_timer.stop()
+        self._pending_hotkey = None
         self.log_area.clear()
-        self.log("任务开始...")
+        self.log(f"任务开始：{config_name}" if config_name else "任务开始...")
+        if finder:
+            self.log("找图范围：" + "、".join(s.label for s in finder.screens))
         self.start_btn.setEnabled(False)
+        self.test_btn.setEnabled(False)
+        self.key_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.add_btn.setEnabled(False)
 
         loop = self.loop_check.currentText() == "循环执行"
-        skip_on = self.skip_btn.isChecked()
         try:
-            default_skip_t = float(self.skip_timeout_global.text() or "5")
+            default_skip_t = float(skip_timeout or "5")
         except ValueError:
             default_skip_t = 5.0
-        self.worker = WorkerThread(self.engine, tasks, loop,
-                                   skip_enabled=skip_on,
+        self.worker = WorkerThread(self.engine, tasks, finder, loop,
+                                   skip_enabled=skip_enabled,
                                    default_skip_timeout=default_skip_t)
         self.worker.log_signal.connect(self.log)
-        self.worker.finished_signal.connect(self.on_finished)
+        self.worker.finished.connect(self.on_finished)
+        if config_name is None or self.isActiveWindow():
+            self.showMinimized()
         self.worker.start()
-        self.showMinimized()
 
     def stop_task(self):
         self.engine.stop()
@@ -1345,11 +1521,11 @@ class RPAWindow(QMainWindow):
 
     def on_finished(self):
         self.start_btn.setEnabled(True)
+        self.test_btn.setEnabled(True)
+        self.key_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.add_btn.setEnabled(True)
         self.log("任务已结束")
-        # 任务结束后不再强制弹出/激活窗口，避免连续操作时窗口反复抢占焦点。
-        # 若任务是通过 Ctrl+Shift+G 触发的，窗口在开始时已经显示过一次，这里保持原状（该最小化的继续最小化）即可。
 
     def log(self, msg):
         self.log_area.append(msg)
@@ -1365,32 +1541,48 @@ class RPAWindow(QMainWindow):
             self.skip_btn.setText("⏭ 自动跳过: 关")
             self.skip_btn.setStyleSheet("")
 
-    def _move_to_cursor_screen(self):
-        """将窗口移动到鼠标当前所在的屏幕中央"""
-        cursor_pos = QCursor.pos()
-        for screen in QApplication.screens():
-            if screen.geometry().contains(cursor_pos):
-                sg = screen.geometry()
-                w, h = self.width(), self.height()
-                self.move(
-                    sg.x() + (sg.width() - w) // 2,
-                    sg.y() + (sg.height() - h) // 2,
-                )
-                break
+    def _run_pending_hotkey(self):
+        if self._pending_hotkey is None:
+            self._hotkey_release_timer.stop()
+            return
+        filename, vk = self._pending_hotkey
+        if any(ctypes.windll.user32.GetAsyncKeyState(key) & 0x8000 for key in (0x10, 0x11, 0x12, vk)):
+            return
+        self._hotkey_release_timer.stop()
+        self._pending_hotkey = None
+        if not self.start_btn.isEnabled() or QApplication.activeModalWidget():
+            return
+        if filename == CURRENT:
+            self.start_task()
+            return
+        try:
+            filepath = os.path.join(self.prefs["configs_dir"], filename)
+            tasks, skip_enabled, skip_timeout = read_config(filepath)
+            if not tasks:
+                raise ValueError("请至少添加一条指令")
+            for index, task in enumerate(tasks, start=1):
+                if task.get("type") not in CMD_TYPES_REV or task.get("value") in (None, ""):
+                    raise ValueError(f"第 {index} 步的指令或参数无效")
+        except (OSError, ValueError, TypeError) as e:
+            self.log(f"⚠ 快捷键无法运行 {filename}：{e}")
+            return
+        self._start_tasks(tasks, skip_enabled, skip_timeout, config_name=filename)
 
     def nativeEvent(self, event_type, message):
-        if event_type == b"windows_generic_MSG":
+        if event_type == b"windows_generic_MSG" and hasattr(self, "keys"):
             msg = ctypes.wintypes.MSG.from_address(int(message))
-            if msg.message == _WM_HOTKEY and msg.wParam == _HOTKEY_ID:
-                self._move_to_cursor_screen()
-                self.showNormal()
-                self.activateWindow()
-                self.start_task()
+            if msg.message == WM_HOTKEY and msg.wParam in self.keys.active:
+                if (self.start_btn.isEnabled() and self._pending_hotkey is None
+                        and not QApplication.activeModalWidget()):
+                    self._pending_hotkey = self.keys.active[msg.wParam]
+                    self._hotkey_release_timer.start()
                 return True, 0
         return super().nativeEvent(event_type, message)
 
     def closeEvent(self, event):
-        ctypes.windll.user32.UnregisterHotKey(int(self.winId()), _HOTKEY_ID)
+        self.test_timer.stop()
+        self.keys.clear()
+        self._hotkey_release_timer.stop()
         if self.worker and self.worker.isRunning():
             self.engine.stop()
             self.worker.quit()
@@ -1403,7 +1595,9 @@ def main():
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("waterRPA.app.1")
 
     app = QApplication(sys.argv)
-    icon_path = os.path.join(_SCRIPT_DIR, "icon.svg")
+    icon_path = os.path.join(_resource_dir(), "icon.svg")
+    if not os.path.exists(icon_path):
+        icon_path = os.path.join(_SCRIPT_DIR, "icon.svg")
     if os.path.exists(icon_path):
         from PySide6.QtGui import QIcon
         icon = QIcon(icon_path)
